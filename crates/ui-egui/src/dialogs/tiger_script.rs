@@ -1258,13 +1258,6 @@ fn tiger_script_body(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, open
             if let Some(selected) = &app.tiger_script.selected_script {
                 ui.label(egui::RichText::new(format!("· {selected}")).font(theme::ui_font(12.0)).color(t.text_dim));
             }
-            if running {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let live = if stopping { lang.tr("Stopping…") } else { lang.tr("Running…") };
-                    let lbl = ui.label(egui::RichText::new(live).font(theme::ui_font(12.0)).color(t.text_dim));
-                    ui.ctx().accesskit_node_builder(lbl.id, |node| node.set_live(egui::accesskit::Live::Polite));
-                });
-            }
         });
         ui.add_space(4.0);
 
@@ -1305,7 +1298,7 @@ fn tiger_script_body(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, open
         }
 
         ui.add_space(10.0);
-        render_output(ui, lang, &t, running, stopping, app.tiger_script.last_run.as_ref(), output_h);
+        render_output(ui, lang, &t, running, app.tiger_script.last_run.as_ref(), output_h);
     };
 
     egui::Frame::NONE.inner_margin(body_margin).show(ui, |ui| {
@@ -1793,14 +1786,11 @@ fn render_action_row(ui: &mut egui::Ui, lang: Language, t: &Tokens, state: Contr
     action
 }
 
-fn render_output(ui: &mut egui::Ui, lang: Language, t: &Tokens, running: bool, stopping: bool, last_run: Option<&TigerScriptRun>, output_h: f32) {
+fn render_output(ui: &mut egui::Ui, lang: Language, t: &Tokens, running: bool, last_run: Option<&TigerScriptRun>, output_h: f32) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.label(egui::RichText::new(lang.tr("Output")).font(theme::ui_bold(13.0)).color(t.text));
-        if running {
-            let status = if stopping { lang.tr("Stopping…") } else { lang.tr("Running…") };
-            ui.label(egui::RichText::new(status).font(theme::ui_font(12.0)).color(t.text_dim));
-        } else if let Some(run) = last_run {
+        if !running && let Some(run) = last_run {
             let (status, color) = match run {
                 TigerScriptRun::Ok { changed: true, .. } => (lang.tr("Completed — workbook changed"), t.text_dim),
                 TigerScriptRun::Ok { changed: false, .. } => (lang.tr("Completed — workbook unchanged"), t.text_dim),

@@ -1,15 +1,27 @@
 //! Tiger ribbon tab and `tigerScript` popup dialog end-to-end tests through headless egui.
 
+use std::time::Duration;
+
 use egui::{Key, vec2};
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use gridcraft_engine::{Session, Trust, io};
 use gridcraft_script::{list_stored_scripts, load_stored_script, save_stored_script};
-use gridcraft_ui_egui::SheetApp;
 use gridcraft_ui_egui::dialogs::tiger_script::{DEFAULT_SOURCE, UNDO_LABEL, load_script_into_editor};
 use gridcraft_ui_egui::ribbon::{RibbonOverflow, TABS};
+use gridcraft_ui_egui::{SheetApp, monotonic_ms};
 use serde_json::json;
 
 type Harness = egui_kittest::Harness<'static, SheetApp>;
+
+fn wait_until_script_idle(h: &mut Harness) {
+    let deadline_ms = monotonic_ms() + 10_000.0;
+    while h.state().tiger_script.is_running() {
+        assert!(monotonic_ms() < deadline_ms, "background Tiger script did not finish in time");
+        h.run_steps(1);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    h.run_steps(3);
+}
 
 fn app_at(width: f32, session: Session, tab: &str) -> Harness {
     let mut app = crate::common::app(session);
@@ -85,7 +97,8 @@ fn running_script_from_dialog_writes_cells_and_shows_output() {
     h.run_steps(4);
 
     h.get_by_label("Run").click();
-    h.run_steps(4);
+    h.run_steps(2);
+    wait_until_script_idle(&mut h);
 
     assert_eq!(cell_value(&mut h, "A1"), json!("Hello from Tiger"));
     assert_eq!(cell_value(&mut h, "A2"), json!(42.0));
@@ -122,7 +135,8 @@ gridcraft.run("no.such.command");
     h.run_steps(2);
 
     h.get_by_label("Run").click();
-    h.run_steps(4);
+    h.run_steps(2);
+    wait_until_script_idle(&mut h);
 
     assert_eq!(cell_value(&mut h, "A1"), json!("keep"), "failed script rolls back workbook edits");
     assert!(h.query_by_label_contains("Failed — changes rolled back").is_some(), "failure status is shown");
@@ -143,7 +157,8 @@ fn protected_sheet_reports_notice_and_rolls_back_blocked_edits() {
     assert!(h.query_by_label_contains("active sheet is protected").is_some(), "protection notice is shown");
 
     h.get_by_label("Run").click();
-    h.run_steps(4);
+    h.run_steps(2);
+    wait_until_script_idle(&mut h);
 
     assert_eq!(cell_value(&mut h, "A1"), json!(null), "blocked write leaves cell unchanged");
     assert!(h.query_by_label_contains("Failed — changes rolled back").is_some(), "protection failure is surfaced");
@@ -245,4 +260,141 @@ fn starter_script_is_not_shown_when_workbook_already_has_stored_scripts() {
 
     assert_eq!(h.state().tiger_script.selected_script.as_deref(), Some("Existing"));
     assert_eq!(h.state().tiger_script.source, "print(\"from file\");\n");
+}
+
+#[test]
+fn stopping_long_running_script_cancels_promptly_and_leaves_workbook_unchanged() {
+    let mut session = crate::support::blank_session();
+    session.execute("cell.set", json!({"cell": "A1", "input": "keep"})).expect("seed A1");
+    let undo_before = session.execute_headless("history.list", json!({})).expect("history")["undo"].clone();
+
+    let mut h = app_at(1200.0, session, "Tiger");
+    h.get_by_label("Run Script").click();
+    h.run_steps(4);
+
+    // A looping script touching cells runs for seconds if left alone (well below the 1M-step cap)
+    // so it stays in the running state until Stop is clicked.
+    let long_source = r#"import * as gridcraft from "gridcraft";
+
+print("loop started");
+var i = 0;
+while (i < 50000) {
+    gridcraft.run("cell.set", {"cell": "A1", "input": str(i)});
+    i += 1;
+}
+"#;
+    h.state_mut().tiger_script.source = long_source.into();
+    h.run_steps(2);
+
+    h.get_by_label("Run").click();
+    h.run_steps(2);
+
+    assert!(h.state().tiger_script.is_running(), "dialog entered running state");
+    assert!(h.query_by_label("Stop").is_some(), "Stop button is shown while running");
+    assert!(h.query_by_label("Run").is_none(), "Run button is hidden while running");
+    assert!(h.query_by_label_contains("Running script…").is_some(), "running status is shown");
+    assert_eq!(cell_value(&mut h, "A1"), json!("keep"), "live workbook stays untouched while worker runs");
+    h.check_accessibility();
+
+    // Save, Delete, Close, and the editor are disabled while running; typing or pressing Escape
+    // does not mutate the script or close the dialog.
+    let source_snapshot = h.state().tiger_script.source.clone();
+    assert!(h.get_by_label("Save").accesskit_node().is_disabled(), "Save is disabled while running");
+    assert!(h.get_by_label("Delete").accesskit_node().is_disabled(), "Delete is disabled while running");
+    assert!(h.get_by_label("Close").accesskit_node().is_disabled(), "Close is disabled while running");
+    h.key_press(Key::A);
+    h.run_steps(2);
+    assert!(h.state().dialog.is_some(), "dialog stays open mid-run");
+    assert_eq!(h.state().tiger_script.source, source_snapshot, "editor source is unchanged while running");
+
+    // Pressing Escape while running does not close the dialog or orphan the worker.
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    assert!(h.state().dialog.is_some(), "Escape does not close dialog mid-run");
+    assert!(h.state().tiger_script.is_running(), "worker is still active until Stop is clicked");
+    assert!(h.query_by_label_contains("click Stop to cancel").is_some(), "blocked-close guidance is shown");
+
+    // Clicking Stop cancels the worker promptly without mutating the workbook.
+    h.get_by_label("Stop").click();
+    h.run_steps(1);
+    wait_until_script_idle(&mut h);
+
+    assert!(!h.state().tiger_script.is_running(), "script stopped cleanly");
+    assert!(h.query_by_label("Run").is_some(), "Run button returns after stop");
+    assert!(h.query_by_label("Stop").is_none(), "Stop button disappears after stop");
+    assert_eq!(cell_value(&mut h, "A1"), json!("keep"), "cancelled run leaves workbook unchanged");
+    assert_eq!(
+        h.state_mut().session.execute_headless("history.list", json!({})).expect("history")["undo"],
+        undo_before,
+        "cancelled run adds no undo entry"
+    );
+    assert!(h.query_by_label_contains("Stopped — no changes applied").is_some(), "stopped status is shown");
+    assert!(h.query_by_label_contains("loop started").is_some(), "captured output before stop is preserved");
+    h.check_accessibility();
+
+    // Once stopped, dark theme accessibility still passes and Escape closes the dialog.
+    h.state_mut().ui.dark = true;
+    h.run_steps(3);
+    h.check_accessibility();
+
+    h.key_press(Key::Escape);
+    h.run_steps(4);
+    assert!(h.state().dialog.is_none(), "Escape closes dialog once script is idle");
+}
+
+#[test]
+fn completed_background_run_lands_as_one_undo_step_and_restores_dialog_controls() {
+    let mut session = crate::support::blank_session();
+    let doc1_uid = session.doc().unwrap().uid;
+    session.execute("cell.set", json!({"cell": "A1", "input": "keep-seed"})).expect("seed doc1");
+    session.new_workbook();
+    let doc2_uid = session.doc().unwrap().uid;
+    session.execute("cell.set", json!({"cell": "C3", "input": "doc2-cell"})).expect("seed doc2");
+    let doc1_idx = session.document_index(doc1_uid).expect("doc1 index");
+    session.set_active(doc1_idx);
+
+    let mut h = app_at(1200.0, session, "Tiger");
+    h.get_by_label("Run Script").click();
+    h.run_steps(4);
+
+    h.state_mut().tiger_script.source = r#"import * as gridcraft from "gridcraft";
+
+gridcraft.run("cell.set", {"cell": "A2", "input": "15"});
+gridcraft.run("cell.set", {"cell": "A3", "input": "=A2*2"});
+gridcraft.run("home.bold", {"range": "A2:A3"});
+print("result=" + str(gridcraft.get_cell("A3")));
+"#
+    .into();
+    h.run_steps(2);
+
+    h.get_by_label("Run").click();
+    h.run_steps(2);
+    wait_until_script_idle(&mut h);
+
+    assert_eq!(cell_value(&mut h, "A1"), json!("keep-seed"));
+    assert_eq!(cell_value(&mut h, "A2"), json!(15.0));
+    assert_eq!(cell_value(&mut h, "A3"), json!(30.0));
+    assert!(h.query_by_label_contains("result=30").is_some(), "output shown after background completion");
+    assert!(h.query_by_label_contains("Completed — workbook changed").is_some(), "completed status shown");
+
+    let history = h.state_mut().session.execute_headless("history.list", json!({})).expect("history");
+    let undo_entries = history["undo"].as_array().expect("undo array");
+    assert_eq!(undo_entries.len(), 2, "single Tiger Script undo step + seed edit: {undo_entries:?}");
+    assert_eq!(undo_entries[0], json!(UNDO_LABEL));
+
+    // Undoing once reverts the entire background run while preserving the earlier edit.
+    h.state_mut().run("edit.undo", json!({})).expect("undo background run");
+    assert_eq!(cell_value(&mut h, "A1"), json!("keep-seed"));
+    assert_eq!(cell_value(&mut h, "A2"), json!(null));
+    assert_eq!(cell_value(&mut h, "A3"), json!(null));
+
+    // Other open document stayed intact.
+    let doc2_idx = h.state().session.document_index(doc2_uid).expect("doc2 still open");
+    h.state_mut().session.set_active(doc2_idx);
+    assert_eq!(cell_value(&mut h, "C3"), json!("doc2-cell"));
+
+    // Dialog controls are interactive again and Close works.
+    h.get_by_label("Close").click();
+    h.run_steps(4);
+    assert!(h.state().dialog.is_none(), "Close button closes dialog after completion");
 }

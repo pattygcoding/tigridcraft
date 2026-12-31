@@ -40,9 +40,9 @@ print("Revenue total: " + str(total));
 ### What this fork adds today
 
 - **Tiger ribbon tab**: adds a **Tiger** tab with the **Run Script** button right after **Automate**.
-- **Tiger Script dialog**: saved-script manager (picker, script name field, **Save** with overwrite confirmation, **Delete** with one-click **Undo**), multi-line editor, **Run** button (`Ctrl+Enter` / `Cmd+Enter`), **Clear** and **Close** buttons, status line, and an output and error pane.
+- **Tiger Script dialog**: saved-script manager (picker, script name field, **Save** with overwrite confirmation, **Delete** with one-click **Undo**), multi-line editor, non-blocking **Run** (`Ctrl+Enter` / `Cmd+Enter`) with an interactive **Stop** button, **Clear** and **Close** buttons, status line, and an output and error pane.
 - **Workbook script persistence**: stores Tiger scripts inside `.xlsx`, `.xlsm`, and GridCraft JSON workbooks via hidden workbook-scope defined names (`_gc_tiger_<n>_<k>`, versioned JSON), with undoable `tiger.saveScript` / `tiger.deleteScript` and query `tiger.listScripts` / `tiger.getScript` engine commands.
-- **Embedded runtime (`crates/script`)**: exposes `gridcraft.run`, `get_cell`, `get_range`, `active_sheet`, and `sheet_names`, plus helpers to list, load, save, delete, and run workbook-stored scripts. Each run records one undo step, rolls back all workbook edits on error, and defaults to a 1,000,000-step VM cap.
+- **Embedded runtime (`crates/script`)**: exposes `gridcraft.run`, `get_cell`, `get_range`, `active_sheet`, and `sheet_names`, a snapshot-based `BackgroundRun` worker with cooperative cancellation, and helpers to list, load, save, delete, and run workbook-stored scripts. Each completed run records one undo step, cancelled or failed runs leave the workbook unchanged, and runs default to a 1,000,000-step VM safety cap.
 - **CLI subcommand (`gridcraft-cli tiger`)**: runs `.tg` files or workbook-stored scripts (`--script <name>`), and lists, saves, or deletes stored scripts (`--list-scripts`, `--save-script`, `--delete-script`).
 
 ```sh
@@ -57,7 +57,7 @@ See [docs/tiger-scripting.md](docs/tiger-scripting.md) for the module API, workb
 
 - Stored scripts persist in `.xlsx`, `.xlsm`, and GridCraft JSON workbooks (up to 100 scripts per workbook, 256 KiB source each); flat exports such as CSV, TSV, and HTML do not carry stored scripts.
 - There are no on-open or on-edit event hooks yet; scripts only run when invoked explicitly.
-- There is no interactive **Stop** button yet; loops stop when they hit the step limit.
+- Background execution with interactive **Stop** runs on a worker thread on desktop targets; WebAssembly builds still execute scripts synchronously, and editing the target workbook while a background run is in flight rejects stale adoption rather than overwriting your edits.
 
 ---
 

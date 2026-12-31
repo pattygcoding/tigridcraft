@@ -489,6 +489,8 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         // In Solver Options, Escape (or closing the window) cancels the options only.
         if in_solver_options(&d) {
             cancel_solver_options(&mut d);
+        } else if d.name == "tigerScript" && app.tiger_script.is_running() {
+            super::tiger_script::blocked_close_notice(app);
         } else {
             open = false;
             super::function_arguments::closed(app, &d);

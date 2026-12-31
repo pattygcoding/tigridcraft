@@ -1,8 +1,10 @@
 //! Tiger Script dialog (`tigerScript`): edit, save, load, delete, and run in-process Tiger
 //! scripts against the active workbook through `gridcraft-script` and the `tiger.*` commands.
 
+use std::time::Duration;
+
 use egui::{Key, vec2};
-use gridcraft_script::{ScriptOptions, StoredTigerScriptSummary, list_stored_scripts, load_stored_script, run_script, stored_script_filename};
+use gridcraft_script::{BackgroundRun, ScriptOptions, StoredTigerScriptSummary, list_stored_scripts, load_stored_script, stored_script_filename};
 use serde_json::{Value as Json, json};
 
 use super::{Dialog, SheetApp};
@@ -28,6 +30,7 @@ print("Wrote A1 and A2 on " + gridcraft.active_sheet() + ": " + str(gridcraft.ge
 #[derive(Clone, Debug, PartialEq)]
 pub enum TigerScriptRun {
     Ok { output: String, return_value: Option<Json>, changed: bool },
+    Stopped { output: String },
     Err { kind: String, origin: String, message: String, output: String },
 }
 
@@ -48,8 +51,15 @@ impl TigerScriptStatus {
     }
 }
 
+#[derive(Debug)]
+struct ActiveTigerRun {
+    run: BackgroundRun,
+    script_name: Option<String>,
+    focus_stop: bool,
+}
+
 /// Session-scoped Tiger script dialog state kept on [`SheetApp`].
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct TigerScriptState {
     pub source: String,
     pub script_name: String,
@@ -60,6 +70,7 @@ pub struct TigerScriptState {
     pub deleted_backup: Option<(String, String)>,
     pub loaded_doc: Option<u64>,
     pub initialized: bool,
+    active_run: Option<ActiveTigerRun>,
 }
 
 impl Default for TigerScriptState {
@@ -74,7 +85,20 @@ impl Default for TigerScriptState {
             deleted_backup: None,
             loaded_doc: None,
             initialized: false,
+            active_run: None,
         }
+    }
+}
+
+impl TigerScriptState {
+    /// Reports whether a Tiger script is currently executing on the background worker.
+    pub fn is_running(&self) -> bool {
+        self.active_run.is_some()
+    }
+
+    /// Reports whether cancellation has been requested for the active background run.
+    pub fn is_stopping(&self) -> bool {
+        self.active_run.as_ref().is_some_and(|active| active.run.is_cancelling())
     }
 }
 
@@ -121,6 +145,9 @@ pub fn workbook_notice(session: &gridcraft_engine::Session, lang: Language) -> O
 pub fn sync_with_workbook(app: &mut SheetApp) -> Vec<StoredTigerScriptSummary> {
     let active_uid = app.session.active().map(|d| d.uid);
     let stored = if active_uid.is_some() { list_stored_scripts(&mut app.session).unwrap_or_default() } else { Vec::new() };
+    if app.tiger_script.is_running() {
+        return stored;
+    }
 
     let switched_doc = app.tiger_script.initialized && app.tiger_script.loaded_doc != active_uid;
     if !app.tiger_script.initialized || switched_doc {
@@ -288,8 +315,18 @@ fn start_new_script(app: &mut SheetApp, has_stored_scripts: bool) {
     app.tiger_script.status = None;
 }
 
-/// Runs the script currently stored in `app.tiger_script.source` against `app.session`.
+/// Starts running the script currently stored in `app.tiger_script.source` in the background
+/// against a copy-on-write snapshot of `app.session`.
 pub fn execute_active_script(app: &mut SheetApp) {
+    start_active_script(app, None);
+}
+
+/// Starts executing the active Tiger script on a background worker thread and schedules an
+/// immediate UI repaint via `ctx` when the worker finishes.
+pub fn start_active_script(app: &mut SheetApp, ctx: Option<egui::Context>) {
+    if app.tiger_script.is_running() {
+        return;
+    }
     let lang = app.ui.language;
     if app.session.active().is_none() {
         let msg = lang.tr("No active workbook is open.").to_string();
@@ -301,20 +338,23 @@ pub fn execute_active_script(app: &mut SheetApp) {
     app.tiger_script.pending_overwrite = None;
     let options = ScriptOptions::default().with_undo_label(UNDO_LABEL);
     let source = app.tiger_script.source.clone();
-    let filename = app.tiger_script.selected_script.as_deref().map(stored_script_filename).unwrap_or_else(|| SCRIPT_FILENAME.to_string());
-    let result = run_script(&mut app.session, &source, &filename, &options);
-    app.after_engine();
-    match result {
-        Ok(outcome) => {
-            let status_text = match (&app.tiger_script.selected_script, outcome.changed) {
-                (Some(name), true) => lang.tr_fill("Ran “{name}” — workbook changed", &[("name", name)]),
-                (Some(name), false) => lang.tr_fill("Ran “{name}” — workbook unchanged", &[("name", name)]),
-                (None, true) => lang.tr("Ran script — workbook changed").to_string(),
-                (None, false) => lang.tr("Ran script — workbook unchanged").to_string(),
+    let script_name = app.tiger_script.selected_script.clone();
+    let filename = script_name.as_deref().map(stored_script_filename).unwrap_or_else(|| SCRIPT_FILENAME.to_string());
+    let wake = ctx.as_ref().map(|c| {
+        let repaint_ctx = c.clone();
+        Box::new(move || repaint_ctx.request_repaint()) as Box<dyn FnOnce() + Send>
+    });
+    match BackgroundRun::start_with_wake(&app.session, source, filename, options, wake) {
+        Ok(run) => {
+            let status_text = match &script_name {
+                Some(name) => lang.tr_fill("Running “{name}”…", &[("name", name)]),
+                None => lang.tr("Running script…").to_string(),
             };
             app.tiger_script.status = Some(TigerScriptStatus::info(status_text));
-            app.tiger_script.last_run =
-                Some(TigerScriptRun::Ok { output: outcome.output, return_value: outcome.return_value, changed: outcome.changed });
+            app.tiger_script.active_run = Some(ActiveTigerRun { run, script_name, focus_stop: true });
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
         }
         Err(failure) => {
             app.tiger_script.status = Some(TigerScriptStatus::error(lang.tr("Script failed — changes rolled back")));
@@ -324,11 +364,81 @@ pub fn execute_active_script(app: &mut SheetApp) {
     }
 }
 
+/// Requests cooperative cancellation of the currently running background Tiger script.
+pub fn stop_active_script(app: &mut SheetApp) {
+    let Some(active) = app.tiger_script.active_run.as_ref() else {
+        return;
+    };
+    active.run.cancel();
+    let lang = app.ui.language;
+    app.tiger_script.status = Some(TigerScriptStatus::info(lang.tr("Stopping script…")));
+}
+
+/// Updates the status line when the user tries to close the dialog (Escape or window close button)
+/// while a script is still running.
+pub(crate) fn blocked_close_notice(app: &mut SheetApp) {
+    if !app.tiger_script.is_running() || app.tiger_script.is_stopping() {
+        return;
+    }
+    let lang = app.ui.language;
+    app.tiger_script.status = Some(TigerScriptStatus::info(lang.tr("Script is running — click Stop to cancel before closing.")));
+}
+
+/// Polls an active background Tiger script run without blocking the UI thread.
+///
+/// Returns `true` when a run completed or stopped on this poll.
+pub fn poll_active_script(app: &mut SheetApp, ctx: Option<&egui::Context>) -> bool {
+    let finished = match app.tiger_script.active_run.as_mut() {
+        Some(active) => active.run.try_finish(),
+        None => return false,
+    };
+    let Some(result) = finished else {
+        if let Some(ctx) = ctx {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+        return false;
+    };
+    let active = app.tiger_script.active_run.take();
+    let script_name = active.and_then(|a| a.script_name);
+    let cancelled = result.is_cancelled();
+    let lang = app.ui.language;
+    match result.apply(&mut app.session) {
+        Ok(outcome) => {
+            app.after_engine();
+            let status_text = match (&script_name, outcome.changed) {
+                (Some(name), true) => lang.tr_fill("Ran “{name}” — workbook changed", &[("name", name)]),
+                (Some(name), false) => lang.tr_fill("Ran “{name}” — workbook unchanged", &[("name", name)]),
+                (None, true) => lang.tr("Ran script — workbook changed").to_string(),
+                (None, false) => lang.tr("Ran script — workbook unchanged").to_string(),
+            };
+            app.tiger_script.status = Some(TigerScriptStatus::info(status_text));
+            app.tiger_script.last_run =
+                Some(TigerScriptRun::Ok { output: outcome.output, return_value: outcome.return_value, changed: outcome.changed });
+        }
+        Err(failure) if cancelled || failure.kind == "interrupted" => {
+            app.tiger_script.status = Some(TigerScriptStatus::info(lang.tr("Stopped — no changes applied")));
+            app.tiger_script.last_run = Some(TigerScriptRun::Stopped { output: failure.output });
+        }
+        Err(failure) => {
+            app.tiger_script.status = Some(TigerScriptStatus::error(lang.tr("Script failed — changes rolled back")));
+            app.tiger_script.last_run =
+                Some(TigerScriptRun::Err { kind: failure.kind, origin: failure.origin, message: failure.message, output: failure.output });
+        }
+    }
+    if let Some(ctx) = ctx {
+        ctx.request_repaint();
+    }
+    true
+}
+
 /// Renders the `tigerScript` dialog body.
 pub(super) fn tiger_script(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, open: &mut bool) {
+    poll_active_script(app, Some(ui.ctx()));
     let lang = app.ui.language;
     let t = Tokens::get(ui.ctx());
     let stored = sync_with_workbook(app);
+    let running = app.tiger_script.is_running();
+    let stopping = app.tiger_script.is_stopping();
 
     if let Some((notice, blocking)) = workbook_notice(&app.session, lang) {
         let color = if blocking { t.danger } else { t.text_dim };
@@ -336,9 +446,11 @@ pub(super) fn tiger_script(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
         ui.add_space(4.0);
     }
 
-    render_script_manager(app, ui, lang, &stored);
-    render_overwrite_confirm(app, ui, lang);
-    render_status_line(app, ui, lang);
+    render_script_manager(app, ui, lang, &stored, running);
+    if !running {
+        render_overwrite_confirm(app, ui, lang);
+    }
+    render_status_line(app, ui, lang, running);
 
     ui.add_space(4.0);
     ui.label(lang.tr("Script:"));
@@ -346,10 +458,12 @@ pub(super) fn tiger_script(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
     let row_h = ui.ctx().fonts_mut(|f| f.row_height(&code_editor::font()));
     let mut editor_resp = None;
     egui::Frame::new().fill(t.input_bg).stroke(egui::Stroke::new(1.0, t.input_border)).corner_radius(4.0).inner_margin(4.0).show(ui, |ui| {
-        let options = FieldOptions { max_height: row_h * 12.0, name: lang.tr("Tiger script source"), ..FieldOptions::new(Lang::Tiger) };
+        let options =
+            FieldOptions { max_height: row_h * 12.0, interactive: !running, name: lang.tr("Tiger script source"), ..FieldOptions::new(Lang::Tiger) };
         editor_resp = Some(code_editor::code_field(ui, edit_id, &mut app.tiger_script.source, &options).response);
     });
     if let Some(resp) = editor_resp
+        && !running
         && !d.focus_initialized
     {
         resp.request_focus();
@@ -357,73 +471,82 @@ pub(super) fn tiger_script(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog
     }
 
     ui.add_space(8.0);
-    let run_requested = render_controls(ui, lang, app.tiger_script.last_run.is_some(), open, &mut app.tiger_script.last_run);
-    if run_requested {
-        execute_active_script(app);
+    let focus_stop = app.tiger_script.active_run.as_mut().is_some_and(|active| std::mem::take(&mut active.focus_stop));
+    let controls = ControlsState { running, stopping, focus_stop, has_output: app.tiger_script.last_run.is_some() };
+    match render_controls(ui, lang, controls, open) {
+        ControlAction::None => {}
+        ControlAction::Run => start_active_script(app, Some(ui.ctx().clone())),
+        ControlAction::Stop => stop_active_script(app),
+        ControlAction::Clear => app.tiger_script.last_run = None,
     }
 
     ui.add_space(6.0);
     ui.separator();
     ui.add_space(4.0);
-    render_output(ui, lang, app.tiger_script.last_run.as_ref());
+    render_output(ui, lang, app.tiger_script.is_running(), app.tiger_script.is_stopping(), app.tiger_script.last_run.as_ref());
 }
 
-fn render_script_manager(app: &mut SheetApp, ui: &mut egui::Ui, lang: Language, stored: &[StoredTigerScriptSummary]) {
+fn render_script_manager(app: &mut SheetApp, ui: &mut egui::Ui, lang: Language, stored: &[StoredTigerScriptSummary], running: bool) {
     let mut load_name: Option<String> = None;
     let mut new_clicked = false;
     let mut save_clicked = false;
     let mut delete_name: Option<String> = None;
 
-    ui.horizontal(|ui| {
-        let saved_label = ui.label(lang.tr("Saved:"));
-        let picker_text = match (&app.tiger_script.selected_script, stored.is_empty()) {
-            (Some(name), _) => name.clone(),
-            (None, true) => lang.tr("No saved scripts").to_string(),
-            (None, false) => lang.tr("Unsaved script").to_string(),
-        };
-        let combo = egui::ComboBox::from_id_salt("tiger-script-picker").width(150.0).selected_text(picker_text).show_ui(ui, |ui| {
-            let new_selected = app.tiger_script.selected_script.is_none();
-            if ui.selectable_label(new_selected, lang.tr("New script")).clicked() {
-                new_clicked = true;
-            }
-            for item in stored {
-                let selected = app.tiger_script.selected_script.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&item.name));
-                if ui.selectable_label(selected, &item.name).clicked() {
-                    load_name = Some(item.name.clone());
+    ui.add_enabled_ui(!running, |ui| {
+        ui.horizontal(|ui| {
+            let saved_label = ui.label(lang.tr("Saved:"));
+            let picker_text = match (&app.tiger_script.selected_script, stored.is_empty()) {
+                (Some(name), _) => name.clone(),
+                (None, true) => lang.tr("No saved scripts").to_string(),
+                (None, false) => lang.tr("Unsaved script").to_string(),
+            };
+            let combo = egui::ComboBox::from_id_salt("tiger-script-picker").width(150.0).selected_text(picker_text).show_ui(ui, |ui| {
+                let new_selected = app.tiger_script.selected_script.is_none();
+                if ui.selectable_label(new_selected, lang.tr("New script")).clicked() {
+                    new_clicked = true;
                 }
+                for item in stored {
+                    let selected = app.tiger_script.selected_script.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&item.name));
+                    if ui.selectable_label(selected, &item.name).clicked() {
+                        load_name = Some(item.name.clone());
+                    }
+                }
+            });
+            let combo_resp = combo.response.labelled_by(saved_label.id);
+            combo_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, !running, lang.tr("Saved scripts")));
+
+            let name_label = ui.label(lang.tr("Name:"));
+            let name_resp = ui.add(
+                egui::TextEdit::singleline(&mut app.tiger_script.script_name)
+                    .id_salt("tiger-script-name")
+                    .desired_width(150.0)
+                    .hint_text(lang.tr("Script name")),
+            );
+            let name_resp = name_resp.labelled_by(name_label.id);
+            if name_resp.changed() {
+                app.tiger_script.pending_overwrite = None;
+            }
+
+            let has_doc = app.session.active().is_some();
+            let trimmed = app.tiger_script.script_name.trim().to_string();
+            if ui.add_enabled(has_doc && !trimmed.is_empty(), egui::Button::new(lang.tr("Save")).min_size(vec2(58.0, 26.0))).clicked() {
+                save_clicked = true;
+            }
+
+            let delete_target = app
+                .tiger_script
+                .selected_script
+                .clone()
+                .or_else(|| stored.iter().find(|s| s.name.eq_ignore_ascii_case(&trimmed)).map(|s| s.name.clone()));
+            if ui.add_enabled(has_doc && delete_target.is_some(), egui::Button::new(lang.tr("Delete")).min_size(vec2(64.0, 26.0))).clicked() {
+                delete_name = delete_target;
             }
         });
-        let combo_resp = combo.response.labelled_by(saved_label.id);
-        combo_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, lang.tr("Saved scripts")));
-
-        let name_label = ui.label(lang.tr("Name:"));
-        let name_resp = ui.add(
-            egui::TextEdit::singleline(&mut app.tiger_script.script_name)
-                .id_salt("tiger-script-name")
-                .desired_width(150.0)
-                .hint_text(lang.tr("Script name")),
-        );
-        let name_resp = name_resp.labelled_by(name_label.id);
-        if name_resp.changed() {
-            app.tiger_script.pending_overwrite = None;
-        }
-
-        let has_doc = app.session.active().is_some();
-        let trimmed = app.tiger_script.script_name.trim().to_string();
-        if ui.add_enabled(has_doc && !trimmed.is_empty(), egui::Button::new(lang.tr("Save")).min_size(vec2(58.0, 26.0))).clicked() {
-            save_clicked = true;
-        }
-
-        let delete_target = app
-            .tiger_script
-            .selected_script
-            .clone()
-            .or_else(|| stored.iter().find(|s| s.name.eq_ignore_ascii_case(&trimmed)).map(|s| s.name.clone()));
-        if ui.add_enabled(has_doc && delete_target.is_some(), egui::Button::new(lang.tr("Delete")).min_size(vec2(64.0, 26.0))).clicked() {
-            delete_name = delete_target;
-        }
     });
 
+    if running {
+        return;
+    }
     if new_clicked {
         start_new_script(app, !stored.is_empty());
     }
@@ -475,12 +598,12 @@ fn render_overwrite_confirm(app: &mut SheetApp, ui: &mut egui::Ui, lang: Languag
     }
 }
 
-fn render_status_line(app: &mut SheetApp, ui: &mut egui::Ui, lang: Language) {
+fn render_status_line(app: &mut SheetApp, ui: &mut egui::Ui, lang: Language, running: bool) {
     let Some(status) = app.tiger_script.status.clone() else {
         return;
     };
     let t = Tokens::get(ui.ctx());
-    let has_undo = app.tiger_script.deleted_backup.is_some();
+    let has_undo = !running && app.tiger_script.deleted_backup.is_some();
     let mut undo_clicked = false;
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -496,37 +619,75 @@ fn render_status_line(app: &mut SheetApp, ui: &mut egui::Ui, lang: Language) {
     }
 }
 
-fn render_controls(ui: &mut egui::Ui, lang: Language, has_output: bool, open: &mut bool, last_run: &mut Option<TigerScriptRun>) -> bool {
+struct ControlsState {
+    running: bool,
+    stopping: bool,
+    focus_stop: bool,
+    has_output: bool,
+}
+
+enum ControlAction {
+    None,
+    Run,
+    Stop,
+    Clear,
+}
+
+fn render_controls(ui: &mut egui::Ui, lang: Language, state: ControlsState, open: &mut bool) -> ControlAction {
     let t = Tokens::get(ui.ctx());
-    let cmd_enter = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
-    let mut run_clicked = false;
+    let cmd_enter = !state.running && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
+    let mut action = if cmd_enter { ControlAction::Run } else { ControlAction::None };
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let run_btn = ui.add(egui::Button::new(egui::RichText::new(lang.tr("Run")).color(t.on_accent)).fill(t.accent).min_size(vec2(68.0, 0.0)));
-        if run_btn.clicked() {
-            run_clicked = true;
+        if state.running {
+            let stop_label = if state.stopping { lang.tr("Stopping…") } else { lang.tr("Stop") };
+            let stop_btn = ui.add_enabled(
+                !state.stopping,
+                egui::Button::new(egui::RichText::new(stop_label).color(t.danger)).stroke(egui::Stroke::new(1.0, t.danger)).min_size(vec2(68.0, 0.0)),
+            );
+            if state.focus_stop {
+                stop_btn.request_focus();
+            }
+            if stop_btn.clicked() {
+                action = ControlAction::Stop;
+            }
+        } else {
+            let run_btn = ui.add(egui::Button::new(egui::RichText::new(lang.tr("Run")).color(t.on_accent)).fill(t.accent).min_size(vec2(68.0, 0.0)));
+            if run_btn.clicked() {
+                action = ControlAction::Run;
+            }
         }
-        if ui.add_enabled(has_output, egui::Button::new(lang.tr("Clear")).min_size(vec2(64.0, 0.0))).clicked() {
-            *last_run = None;
+        if ui.add_enabled(!state.running && state.has_output, egui::Button::new(lang.tr("Clear")).min_size(vec2(64.0, 0.0))).clicked() {
+            action = ControlAction::Clear;
         }
-        if ui.add(egui::Button::new(lang.tr("Close")).min_size(vec2(64.0, 0.0))).clicked() {
+        if ui.add_enabled(!state.running, egui::Button::new(lang.tr("Close")).min_size(vec2(64.0, 0.0))).clicked() {
             *open = false;
         }
-        let hint = if ui.ctx().os() == egui::os::OperatingSystem::Mac { lang.tr("Cmd+Enter to run") } else { lang.tr("Ctrl+Enter to run") };
+        let hint = if state.running {
+            lang.tr("Stop cancels without changing the workbook.")
+        } else if ui.ctx().os() == egui::os::OperatingSystem::Mac {
+            lang.tr("Cmd+Enter to run")
+        } else {
+            lang.tr("Ctrl+Enter to run")
+        };
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.label(egui::RichText::new(hint).small().color(t.text_dim));
         });
     });
-    run_clicked || cmd_enter
+    action
 }
 
-fn render_output(ui: &mut egui::Ui, lang: Language, last_run: Option<&TigerScriptRun>) {
+fn render_output(ui: &mut egui::Ui, lang: Language, running: bool, stopping: bool, last_run: Option<&TigerScriptRun>) {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(lang.tr("Output")).strong());
-        if let Some(run) = last_run {
+        if running {
+            let status = if stopping { lang.tr("Stopping…") } else { lang.tr("Running…") };
+            ui.label(egui::RichText::new(status).small().color(t.text_dim));
+        } else if let Some(run) = last_run {
             let (status, color) = match run {
                 TigerScriptRun::Ok { changed: true, .. } => (lang.tr("Completed — workbook changed"), t.text_dim),
                 TigerScriptRun::Ok { changed: false, .. } => (lang.tr("Completed — workbook unchanged"), t.text_dim),
+                TigerScriptRun::Stopped { .. } => (lang.tr("Stopped"), t.text_dim),
                 TigerScriptRun::Err { .. } => (lang.tr("Failed — changes rolled back"), t.danger),
             };
             ui.label(egui::RichText::new(status).small().color(color));
@@ -536,14 +697,18 @@ fn render_output(ui: &mut egui::Ui, lang: Language, last_run: Option<&TigerScrip
     egui::Frame::new().fill(t.input_bg).stroke(egui::Stroke::new(1.0, t.input_border)).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
         ui.set_min_width(ui.available_width());
         egui::ScrollArea::vertical().id_salt("tiger-script-output").max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
-            render_output_body(ui, lang, last_run);
+            render_output_body(ui, lang, running, last_run);
         });
     });
 }
 
-fn render_output_body(ui: &mut egui::Ui, lang: Language, last_run: Option<&TigerScriptRun>) {
+fn render_output_body(ui: &mut egui::Ui, lang: Language, running: bool, last_run: Option<&TigerScriptRun>) {
     let t = Tokens::get(ui.ctx());
     let mono = code_editor::font();
+    if running {
+        ui.label(egui::RichText::new(lang.tr("Waiting for script to finish.")).color(t.text_dim));
+        return;
+    }
     match last_run {
         None => {
             ui.label(egui::RichText::new(lang.tr("Run the script to see output.")).color(t.text_dim));
@@ -561,6 +726,14 @@ fn render_output_body(ui: &mut egui::Ui, lang: Language, last_run: Option<&Tiger
             }
             if output.is_empty() && return_value.is_none() {
                 ui.label(egui::RichText::new(lang.tr("No output.")).color(t.text_dim));
+            }
+        }
+        Some(TigerScriptRun::Stopped { output }) => {
+            if !output.is_empty() {
+                ui.label(egui::RichText::new(lang.tr("Output before stop:")).small().color(t.text_dim));
+                ui.add(egui::Label::new(egui::RichText::new(output).font(mono).color(t.text)).wrap());
+            } else {
+                ui.label(egui::RichText::new(lang.tr("No output before stop.")).color(t.text_dim));
             }
         }
         Some(TigerScriptRun::Err { kind, origin, message, output }) => {
@@ -638,6 +811,12 @@ mod tests {
         session.new_workbook();
         let mut app = SheetApp::new(session, Default::default());
         execute_active_script(&mut app);
+        let deadline_ms = crate::monotonic_ms() + 5_000.0;
+        while app.tiger_script.is_running() {
+            assert!(crate::monotonic_ms() < deadline_ms, "background Tiger script timed out");
+            poll_active_script(&mut app, None);
+            std::thread::yield_now();
+        }
         match app.tiger_script.last_run {
             Some(TigerScriptRun::Ok { ref output, changed, return_value: None }) => {
                 assert!(changed);

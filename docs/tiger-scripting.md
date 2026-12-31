@@ -30,10 +30,11 @@ Parameters passed to `gridcraft.run` convert between Tiger values and `serde_jso
 
 ## Entry points
 
-`gridcraft-script` supports two execution models:
+`gridcraft-script` supports three execution models:
 
 1. **One-shot (`run_script`)**: parses and runs top-level code in a fresh runtime, then optionally invokes a named entry function with positional JSON arguments (`ScriptOptions::with_entry` and `ScriptOptions::with_args`).
 2. **Persistent (`TigerRuntime`)**: keeps the Tiger global environment alive across calls so a host can `load` a script once, inspect exports with `has_function` or `get`, invoke functions repeatedly with `call` or `call_tiger`, and clear script state with `reset` while keeping the `"gridcraft"` module registered.
+3. **Background (`BackgroundRun`)**: snapshots the active workbook copy-on-write and executes the script on a worker thread with a shared cancellation flag (`BackgroundRun::cancel`). Polling with `try_finish` (or `wait`) yields a `BackgroundResult` whose `apply` method adopts successful edits into the live `Session` as one undo step while leaving cancelled or failed runs completely free of side effects. (On `wasm32`, `BackgroundRun` falls back to synchronous execution.)
 
 Top-level-only runs return `ScriptOutcome { output, return_value: None, changed }`. Invoking an entry function returns `return_value: Some(json_value)`.
 
@@ -78,9 +79,10 @@ The desktop UI exposes Tiger scripting on the **Tiger** ribbon tab, placed right
   - Saving under a new name or updating the currently loaded script writes directly into the active workbook; targeting a different existing script prompts for inline overwrite confirmation before replacing it.
   - Deleting a saved script removes it immediately and offers a one-click **Undo** action alongside a status line and toast to restore it.
   - When a workbook has no stored scripts and the dialog opens empty, the editor is pre-filled with a starter script that imports `"gridcraft"`, writes `A1` and `A2`, and prints a summary. When a workbook already contains stored scripts, the first stored script loads automatically instead of the starter script.
-- Clicking **Run** (or pressing `Ctrl+Enter` / `Cmd+Enter`) executes the editor source synchronously against the active workbook through `gridcraft_script::run_script` with the default `1,000,000`-step VM limit (`DEFAULT_MAX_STEPS`) and records all workbook mutations as one undoable step (`Run Tiger Script`).
-- Captured `print` output, any return value, and whether the workbook changed appear in the output pane below the editor, and a status line reports completed runs and script saves/deletes. On error, all edits roll back atomically and the failure kind, source location, message, and any output captured before the error are shown in the dialog. Protected sheets, read-only opens, and missing active workbooks are reported inline.
-- There is no interactive **Stop** button yet; runaway loops terminate automatically when the step limit is reached.
+- Clicking **Run** (or pressing `Ctrl+Enter` / `Cmd+Enter`) executes the editor source on a background worker thread against a copy-on-write snapshot of the active workbook through `gridcraft_script::BackgroundRun` with the default `1,000,000`-step VM limit (`DEFAULT_MAX_STEPS`), keeping the UI responsive. On completion, all workbook mutations adopt into the live session as one undoable step (`Run Tiger Script`) with existing undo history and other open workbooks intact.
+- While a script is running, **Run** becomes **Stop**, the editor and script-manager controls (**Saved**, **Name**, **Save**, **Delete**, **Clear**, and **Close**) are disabled, and closing the dialog (via **Close**, the title-bar close button, or `Escape`) is blocked until the run finishes or is stopped so no worker thread is orphaned.
+- Clicking **Stop** sets the cooperative cancellation flag so the Tiger VM stops promptly without waiting for the step limit. A stopped run leaves the live workbook completely unchanged, reports **Stopped — no changes applied**, and preserves any `print` output captured before the stop. Runaway loops that are not stopped manually still terminate automatically when the `1,000,000`-step limit is reached.
+- Captured `print` output, any return value, and whether the workbook changed appear in the output pane below the editor, and a status line reports running, stopped, and completed runs as well as script saves and deletes. On error, all edits roll back atomically (the live workbook is never mutated) and the failure kind, source location, message, and any output captured before the error are shown in the dialog. Protected sheets, read-only opens, concurrent workbook edits during a run, and missing active workbooks are reported inline.
 
 ## CLI usage
 

@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gridcraft_engine::{Session, io};
 use gridcraft_script::{
-    MAX_TIGER_SCRIPT_CHARS, MAX_TIGER_SCRIPTS, ScriptOptions, TIGER_SCRIPT_VERSION, TigerRuntime, delete_stored_script, list_stored_scripts,
-    load_stored_script, run_script, run_stored_script, save_stored_script,
+    BackgroundRun, MAX_TIGER_SCRIPT_CHARS, MAX_TIGER_SCRIPTS, ScriptOptions, TIGER_SCRIPT_VERSION, TigerRuntime, delete_stored_script,
+    list_stored_scripts, load_stored_script, run_script, run_stored_script, save_stored_script,
 };
 use serde_json::json;
 
@@ -346,4 +346,106 @@ fn stored_script_helpers_enforce_limits_and_report_missing_scripts() {
     }
     let over = save_stored_script(&mut session, "Overflow", "print(1);", false);
     assert!(over.is_err(), "script count limit");
+}
+
+#[test]
+fn background_run_applies_mutations_as_one_undo_step_and_preserves_other_docs() {
+    let mut session = blank_session();
+    let doc1_uid = session.doc().unwrap().uid;
+    session.execute_headless("cell.set", json!({"cell": "A1", "input": "seed"})).expect("seed doc1");
+
+    // Open a second workbook and keep a distinct value there, then switch back to doc1.
+    session.new_workbook();
+    let doc2_uid = session.doc().unwrap().uid;
+    session.execute_headless("cell.set", json!({"cell": "B2", "input": "other-doc"})).expect("seed doc2");
+    let doc1_idx = session.document_index(doc1_uid).expect("doc1 index");
+    session.set_active(doc1_idx);
+
+    let script = r#"
+import * as gc from "gridcraft";
+
+gc.run("cell.set", {"cell": "A2", "input": "10"});
+gc.run("cell.set", {"cell": "A3", "input": "=A2*3"});
+print("done=" + str(gc.get_cell("A3")));
+"#;
+
+    let run = BackgroundRun::start(&session, script, "bg.tg", ScriptOptions::default()).expect("start background run");
+    let finished = run.wait();
+    assert!(!finished.is_cancelled());
+    let outcome = finished.apply(&mut session).expect("apply background result");
+    assert!(outcome.changed);
+    assert_eq!(outcome.output, "done=30\n");
+
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A1"})).unwrap()["value"], json!("seed"));
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A3"})).unwrap()["value"], json!(30.0));
+
+    let history = session.execute_headless("history.list", json!({})).unwrap()["undo"].clone();
+    let undo_list = history.as_array().expect("undo array");
+    assert_eq!(undo_list.len(), 2, "single script step + prior step: {undo_list:?}");
+    assert_eq!(undo_list[0], json!("Run Tiger Script: bg.tg"));
+
+    // One undo reverts both A2 and A3 while keeping A1.
+    session.execute_headless("edit.undo", json!({})).expect("undo script");
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A1"})).unwrap()["value"], json!("seed"));
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A2"})).unwrap()["value"], json!(null));
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A3"})).unwrap()["value"], json!(null));
+
+    // Other open document is preserved untouched.
+    let doc2_idx = session.document_index(doc2_uid).expect("doc2 still open");
+    session.set_active(doc2_idx);
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "B2"})).unwrap()["value"], json!("other-doc"));
+}
+
+#[test]
+fn background_run_cancel_stops_tight_loop_and_leaves_workbook_unchanged() {
+    let mut session = blank_session();
+    session.execute_headless("cell.set", json!({"cell": "A1", "input": "keep"})).expect("seed A1");
+    let undo_before = session.execute_headless("history.list", json!({})).unwrap()["undo"].clone();
+
+    let script = r#"
+import * as gc from "gridcraft";
+
+print("before tight loop");
+gc.run("cell.set", {"cell": "A1", "input": "mutated"});
+try {
+    while (true) {}
+} catch (err) {
+    print("must not catch interrupt");
+}
+"#;
+
+    // Disable the step cap so only cooperative cancellation terminates the loop.
+    let opts = ScriptOptions::default().with_max_steps(0);
+    let run = BackgroundRun::start(&session, script, "tight.tg", opts).expect("start background run");
+    // Give the worker a moment to enter the loop, then cancel.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    run.cancel();
+
+    let finished = run.wait();
+    assert!(finished.is_cancelled());
+    let failure = finished.apply(&mut session).expect_err("cancelled run returns interrupted failure");
+    assert_eq!(failure.kind, "interrupted");
+    assert!(!failure.output.contains("must not catch interrupt"));
+
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A1"})).unwrap()["value"], json!("keep"));
+    assert_eq!(session.execute_headless("history.list", json!({})).unwrap()["undo"], undo_before);
+}
+
+#[test]
+fn background_run_refuses_stale_adoption_after_concurrent_workbook_edit() {
+    let mut session = blank_session();
+    let script = r#"
+import * as gc from "gridcraft";
+
+gc.run("cell.set", {"cell": "A1", "input": "from-script"});
+"#;
+    let run = BackgroundRun::start(&session, script, "stale.tg", ScriptOptions::default()).expect("start background run");
+    let finished = run.wait();
+
+    // Mutate the live workbook before applying the snapshot result.
+    session.execute_headless("cell.set", json!({"cell": "A1", "input": "live-edit"})).expect("live edit");
+    let err = finished.apply(&mut session).expect_err("stale adoption rejected");
+    assert_eq!(err.kind, "host error");
+    assert!(err.message.contains("changed while the script was running"), "{err}");
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A1"})).unwrap()["value"], json!("live-edit"));
 }

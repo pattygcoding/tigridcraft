@@ -21,6 +21,7 @@
 
 mod bridge;
 mod convert;
+mod runner;
 mod storage;
 
 use std::cell::RefCell;
@@ -36,6 +37,7 @@ use tiger_evaluator::{Embedder, ScriptError as TigerScriptError};
 
 pub use bridge::MAX_OUTPUT_BYTES;
 pub use convert::{MAX_VALUE_DEPTH, json_to_tiger, tiger_to_json};
+pub use runner::{BackgroundResult, BackgroundRun};
 pub use storage::{
     MAX_TIGER_SCRIPT_CHARS, MAX_TIGER_SCRIPT_NAME, MAX_TIGER_SCRIPTS, StoredTigerScript, StoredTigerScriptSummary, TIGER_SCRIPT_VERSION,
     check_script_name, check_script_source, delete_stored_script, list_stored_scripts, load_stored_script, run_stored_script, save_stored_script,
@@ -324,7 +326,7 @@ pub fn run_script(session: &mut Session, source: &str, filename: &str, options: 
     runtime.load_and_call(session, source, filename, options)
 }
 
-fn default_undo_label(filename: &str) -> String {
+pub(crate) fn default_undo_label(filename: &str) -> String {
     if filename.is_empty() { "Run Tiger Script".to_string() } else { format!("Run Tiger Script: {filename}") }
 }
 

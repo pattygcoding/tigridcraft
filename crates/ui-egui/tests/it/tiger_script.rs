@@ -116,7 +116,7 @@ fn running_script_from_dialog_writes_cells_and_shows_output() {
 
     h.get_by_label("Clear").click();
     h.run_steps(3);
-    assert!(h.query_by_label_contains("Run the script to see output.").is_some(), "Clear resets the output pane");
+    assert!(h.query_by_label_contains("Run a script to see output.").is_some(), "Clear resets the output pane");
 }
 
 #[test]
@@ -567,4 +567,169 @@ gc.run("cell.set", {"cell": "C1", "input": str(val) + ":" + ev["cell"]});
     h.run_steps(4);
     wait_until_script_idle(&mut h);
     assert_eq!(cell_value(&mut h, "C1"), json!("42:B3"), "out-of-scope edit does not trigger hook");
+}
+
+fn app_at_size(size: egui::Vec2, session: Session, tab: &str, dark: bool, wgpu: bool) -> Harness {
+    let mut app = crate::common::app(session);
+    app.ui.ribbon_tab = tab.into();
+    app.ui.dark = dark;
+    let builder = crate::common::builder().with_size(size);
+    let builder = if wgpu { builder.wgpu() } else { builder };
+    let mut h = builder.build_ui_state(
+        |ui, app: &mut SheetApp| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    h
+}
+
+fn assert_rect_inside(outer: egui::Rect, inner: egui::Rect, label: &str) {
+    assert!(
+        inner.left() >= outer.left() - 0.5
+            && inner.top() >= outer.top() - 0.5
+            && inner.right() <= outer.right() + 0.5
+            && inner.bottom() <= outer.bottom() + 0.5,
+        "{label} ({inner:?}) overflows viewport ({outer:?})"
+    );
+}
+
+#[test]
+fn dialog_exposes_new_controls_load_example_and_fits_standard_and_compact_viewports() {
+    for (size, dark) in [(vec2(1200.0, 750.0), false), (vec2(1200.0, 750.0), true), (vec2(760.0, 600.0), false), (vec2(760.0, 600.0), true)] {
+        let mut h = app_at_size(size, crate::support::blank_session(), "Tiger", dark, false);
+        assert!(h.query_by_label_contains("Write and run Tiger scripts saved in this workbook.").is_some(), "Tiger ribbon description shown");
+        h.get_by_label("Run Script").click();
+        h.run_steps(4);
+
+        assert!(h.query_by_label_contains("Run Tiger scripts through the workbook command registry.").is_some(), "header subtitle is visible");
+        assert!(h.query_by_label("Trigger: Manual").is_some(), "active trigger summary is visible");
+        assert!(h.query_by_label("Load example").is_some(), "Load example button is visible");
+        assert!(h.query_by_label("Run a script to see output.").is_some(), "empty output state is visible");
+
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        for label in ["Close", "Saved scripts", "Save", "Delete", "Runs on", "Load example", "Clear", "Run", "Output"] {
+            let rect = h.get_by_label(label).rect();
+            assert_rect_inside(viewport, rect, label);
+        }
+        h.check_accessibility();
+
+        // Editing source and clicking Load example restores DEFAULT_SOURCE.
+        h.state_mut().tiger_script.source = "print(\"custom\");\n".into();
+        h.run_steps(2);
+        h.get_by_label("Load example").click();
+        h.run_steps(3);
+        assert_eq!(h.state().tiger_script.source, DEFAULT_SOURCE, "Load example restores starter script");
+        assert!(h.query_by_label_contains("Loaded example script.").is_some(), "Load example updates status line");
+    }
+}
+
+fn park_pointer(h: &mut Harness) {
+    h.input_mut().events.push(egui::Event::PointerMoved(egui::pos2(4.0, 4.0)));
+    h.run_steps(1);
+}
+
+#[test]
+fn tiger_dialog_snapshots_render_when_env_is_set() {
+    let Ok(dir_raw) = std::env::var("GRIDCRAFT_TIGER_DIALOG_SNAPSHOT") else {
+        return;
+    };
+    let out_dir = std::path::PathBuf::from(dir_raw);
+    std::fs::create_dir_all(&out_dir).expect("create snapshot output directory");
+
+    // (a) Dark theme: default example script after a successful run showing output.
+    {
+        let mut h = app_at_size(vec2(1200.0, 750.0), crate::support::blank_session(), "Tiger", true, true);
+        h.get_by_label("Run Script").click();
+        h.run_steps(4);
+        h.get_by_label("Run").click();
+        h.run_steps(2);
+        wait_until_script_idle(&mut h);
+        park_pointer(&mut h);
+        h.check_accessibility();
+        h.render().expect("render dark dialog").save(out_dir.join("tig_dialog_dark.png")).expect("save dark png");
+    }
+
+    // (b) Light theme: default example script after a successful run showing output.
+    {
+        let mut h = app_at_size(vec2(1200.0, 750.0), crate::support::blank_session(), "Tiger", false, true);
+        h.get_by_label("Run Script").click();
+        h.run_steps(4);
+        h.get_by_label("Run").click();
+        h.run_steps(2);
+        wait_until_script_idle(&mut h);
+        park_pointer(&mut h);
+        h.check_accessibility();
+        h.render().expect("render light dialog").save(out_dir.join("tig_dialog_light.png")).expect("save light png");
+    }
+
+    // (c) Running state showing the Stop button, then stopped cleanly so the test finishes.
+    {
+        let mut h = app_at_size(vec2(1200.0, 750.0), crate::support::blank_session(), "Tiger", true, true);
+        h.get_by_label("Run Script").click();
+        h.run_steps(4);
+        h.state_mut().tiger_script.source = r#"import * as gridcraft from "gridcraft";
+
+print("Starting batch calculation...");
+var i = 0;
+while (i < 50000) {
+    gridcraft.run("cell.set", {"cell": "A1", "input": str(i)});
+    i += 1;
+}
+"#
+        .into();
+        h.run_steps(2);
+        h.get_by_label("Run").click();
+        h.run_steps(2);
+        park_pointer(&mut h);
+        assert!(h.state().tiger_script.is_running(), "expected running state for snapshot");
+        h.check_accessibility();
+        h.render().expect("render running dialog").save(out_dir.join("tig_dialog_running.png")).expect("save running png");
+
+        h.get_by_label("Stop").click();
+        h.run_steps(1);
+        wait_until_script_idle(&mut h);
+    }
+
+    // (d) Overwrite-confirm state (and scoped trigger controls visible).
+    {
+        let mut session = crate::support::blank_session();
+        save_stored_script_with_trigger(
+            &mut session,
+            "QuarterlySummary",
+            DEFAULT_SOURCE,
+            TigerTrigger::Edit,
+            Some(TigerTriggerScope { sheet: Some("Sheet1".into()), range: Some("B2:D12".into()) }),
+            false,
+        )
+        .expect("seed QuarterlySummary");
+        save_stored_script(&mut session, "Cleanup", "print(\"clean\");\n", false).expect("seed Cleanup");
+
+        let mut h = app_at_size(vec2(1200.0, 750.0), session, "Tiger", true, true);
+        h.get_by_label("Run Script").click();
+        h.run_steps(4);
+        h.state_mut().tiger_script.script_name = "Cleanup".into();
+        h.run_steps(2);
+        h.get_by_label("Save").click();
+        h.run_steps(4);
+        park_pointer(&mut h);
+        assert!(h.query_by_label_contains("already exists. Replace it?").is_some(), "overwrite confirm visible");
+        h.check_accessibility();
+        h.render().expect("render confirm dialog").save(out_dir.join("tig_dialog_confirm.png")).expect("save confirm png");
+    }
+
+    // (e) Compact 760x600 viewport check to visually inspect zero clipping at tight dimensions.
+    {
+        let mut h = app_at_size(vec2(760.0, 600.0), crate::support::blank_session(), "Tiger", true, true);
+        h.get_by_label("Run Script").click();
+        h.run_steps(4);
+        h.get_by_label("Run").click();
+        h.run_steps(2);
+        wait_until_script_idle(&mut h);
+        park_pointer(&mut h);
+        h.check_accessibility();
+        h.render().expect("render compact dialog").save(out_dir.join("tig_dialog_compact.png")).expect("save compact png");
+    }
 }

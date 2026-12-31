@@ -510,3 +510,13 @@ fn the_marked_editor_underlines_its_mark() {
     assert!(draws_underline(Some(3..4)));
     assert!(!draws_underline(None));
 }
+
+#[test]
+fn row_line_numbers_skip_wrapped_continuations_and_track_newlines() {
+    assert_eq!(row_line_numbers(&[]), Vec::<Option<usize>>::new());
+    assert_eq!(row_line_numbers(&[false]), vec![Some(1)]);
+    assert_eq!(row_line_numbers(&[true, false]), vec![Some(1), Some(2)]);
+    assert_eq!(row_line_numbers(&[true, true, false]), vec![Some(1), Some(2), Some(3)]);
+    // Line 1 wraps across 2 visual rows, line 2 is single row, line 3 wraps across 3 visual rows.
+    assert_eq!(row_line_numbers(&[false, true, true, false, false, false]), vec![Some(1), None, Some(2), Some(3), None, None]);
+}

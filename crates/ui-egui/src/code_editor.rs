@@ -286,13 +286,37 @@ fn color(s: &Syntax, token: Token) -> egui::Color32 {
     }
 }
 
+/// The code editor's font at a given pixel size.
+pub fn font_with_size(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(theme::MONO.into()))
+}
+
 /// The code editor's font: the monospace face at 12.5 px.
 pub fn font() -> FontId {
-    FontId::new(12.5, FontFamily::Name(theme::MONO.into()))
+    font_with_size(12.5)
+}
+
+fn text_format(font: &FontId, color: egui::Color32, line_height: Option<f32>) -> egui::TextFormat {
+    let mut fmt = egui::TextFormat::simple(font.clone(), color);
+    fmt.line_height = line_height;
+    fmt
 }
 
 /// A layout job for `text` with syntax colours.
 pub fn layout_job(text: &str, lang: Lang, font: &FontId, plain: egui::Color32, syntax: &Syntax, wrap_width: f32) -> egui::text::LayoutJob {
+    layout_job_with_line_height(text, lang, font, plain, syntax, wrap_width, None)
+}
+
+/// A layout job for `text` with syntax colours and an optional explicit line height.
+pub fn layout_job_with_line_height(
+    text: &str,
+    lang: Lang,
+    font: &FontId,
+    plain: egui::Color32,
+    syntax: &Syntax,
+    wrap_width: f32,
+    line_height: Option<f32>,
+) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let mut pos = 0usize;
     for (range, token) in highlight(text, lang) {
@@ -300,14 +324,32 @@ pub fn layout_job(text: &str, lang: Lang, font: &FontId, plain: egui::Color32, s
             continue;
         }
         if let (Some(before), Some(span)) = (text.get(pos..range.start), text.get(range.clone())) {
-            job.append(before, 0.0, egui::TextFormat::simple(font.clone(), plain));
-            job.append(span, 0.0, egui::TextFormat::simple(font.clone(), color(syntax, token)));
+            job.append(before, 0.0, text_format(font, plain, line_height));
+            job.append(span, 0.0, text_format(font, color(syntax, token), line_height));
             pos = range.end;
         }
     }
-    job.append(text.get(pos..).unwrap_or(""), 0.0, egui::TextFormat::simple(font.clone(), plain));
+    job.append(text.get(pos..).unwrap_or(""), 0.0, text_format(font, plain, line_height));
     job.wrap.max_width = wrap_width;
     job
+}
+
+/// Maps each laid-out visual row's `ends_with_newline` flag to its 1-based logical line number,
+/// returning `None` for soft-wrapped continuation rows.
+pub fn row_line_numbers(row_ends_with_newline: &[bool]) -> Vec<Option<usize>> {
+    let mut out = Vec::with_capacity(row_ends_with_newline.len());
+    let mut line = 1usize;
+    for idx in 0..row_ends_with_newline.len() {
+        if idx == 0 {
+            out.push(Some(line));
+        } else if row_ends_with_newline[idx - 1] {
+            line += 1;
+            out.push(Some(line));
+        } else {
+            out.push(None);
+        }
+    }
+    out
 }
 
 /// Underlines the byte range `mark` of `job` in `color` (an error's position), splitting the
@@ -680,6 +722,16 @@ pub struct FieldOptions<'a> {
     pub width: f32,
     /// The height shown before it scrolls; the scroll area follows the caret.
     pub max_height: f32,
+    /// Minimum visible height of the scroll area (`0.0` shrinks to content).
+    pub min_height: f32,
+    /// Minimum number of rows the text field reserves for click targeting.
+    pub desired_rows: usize,
+    /// Optional monospace font size override (defaults to [`font`]'s 12.5 px).
+    pub font_size: Option<f32>,
+    /// Optional explicit line height for each visual code row.
+    pub line_height: Option<f32>,
+    /// Paints a scroll- and wrap-synced logical line-number gutter on the left.
+    pub line_numbers: bool,
     /// Whether it takes input. A dialog or message box over the field has the keyboard.
     pub interactive: bool,
     /// Keys the caller acts on itself, in input order (see [`apply_in_order_until`]).
@@ -702,6 +754,11 @@ impl FieldOptions<'_> {
             lang,
             width: f32::INFINITY,
             max_height: 100.0,
+            min_height: 0.0,
+            desired_rows: 1,
+            font_size: None,
+            line_height: None,
+            line_numbers: false,
             interactive: true,
             stop: &|_| false,
             keep_escape: false,
@@ -732,7 +789,7 @@ pub struct FieldOutput {
 /// keeps the indentation, Tab and Shift+Tab, applied in input order (see [`apply_in_order`]).
 pub fn code_field(ui: &mut Ui, id: egui::Id, text: &mut String, options: &FieldOptions<'_>) -> FieldOutput {
     let t = Tokens::get(ui.ctx());
-    let font = font();
+    let font = options.font_size.map(font_with_size).unwrap_or_else(font);
     let lang = options.lang;
     // The input the editor handles itself (Enter with indentation, Tab, Shift+Tab), applied in
     // input order with the typing around it, before the text field sees the rest; what had to
@@ -774,27 +831,108 @@ pub fn code_field(ui: &mut Ui, id: egui::Id, text: &mut String, options: &FieldO
     let syntax = t.syntax;
     let plain = t.text;
     let danger = t.danger;
+    let layouter_font = font.clone();
+    let line_height = options.line_height;
     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
-        let mut job = layout_job(buf.as_str(), lang, &self::font(), plain, &syntax, wrap_width);
+        let mut job = layout_job_with_line_height(buf.as_str(), lang, &layouter_font, plain, &syntax, wrap_width, line_height);
         if let Some(m) = options.mark.clone() {
             underline(&mut job, m, danger);
         }
         ui.fonts_mut(|f| f.layout_job(job))
     };
     let filter = egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: options.keep_escape };
-    let scrolled =
-        egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(options.max_height.max(1.0)).auto_shrink([false, true]).show(ui, |ui| {
-            let out = TextEdit::multiline(text)
-                .id(id)
-                .font(font.clone())
-                .code_editor()
-                .frame(egui::Frame::NONE)
-                .desired_width(options.width)
-                .desired_rows(1)
-                .interactive(options.interactive)
-                .event_filter(filter)
-                .layouter(&mut layouter)
-                .show(ui);
+    let desired_rows = options.desired_rows.max(1);
+    let scrolled = egui::ScrollArea::vertical()
+        .id_salt(id.with("scroll"))
+        .min_scrolled_height(options.min_height.max(0.0))
+        .max_height(options.max_height.max(1.0))
+        .auto_shrink([false, options.min_height <= 0.0])
+        .show(ui, |ui| {
+            let out = if options.line_numbers {
+                let pad_v = 10.0;
+                let code_pad_left = 12.0;
+                let code_pad_right = 10.0;
+                let gutter_font = font_with_size((font.size - 1.5).max(10.5));
+                let line_count = text.bytes().filter(|&b| b == b'\n').count() + 1;
+                let digits = line_count.to_string().len().max(2);
+                let digit_w = ui.fonts_mut(|f| f.glyph_width(&gutter_font, '0'));
+                let gutter_w = (digits as f32 * digit_w + 22.0).ceil().max(42.0);
+                let scroll_origin = ui.cursor().min;
+                let avail_w = ui.available_width();
+                let content_w = if options.width.is_finite() {
+                    (options.width - gutter_w - code_pad_left - code_pad_right).max(80.0)
+                } else {
+                    (avail_w - gutter_w - code_pad_left - code_pad_right).max(80.0)
+                };
+                let bg_idx = ui.painter().add(egui::Shape::Noop);
+                let sep_idx = ui.painter().add(egui::Shape::Noop);
+                let out = ui
+                    .horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        ui.add_space(gutter_w + code_pad_left);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            ui.add_space(pad_v);
+                            let out = TextEdit::multiline(text)
+                                .id(id)
+                                .font(font.clone())
+                                .code_editor()
+                                .frame(egui::Frame::NONE)
+                                .desired_width(content_w)
+                                .desired_rows(desired_rows)
+                                .interactive(options.interactive)
+                                .event_filter(filter)
+                                .layouter(&mut layouter)
+                                .show(ui);
+                            ui.add_space(pad_v);
+                            out
+                        })
+                        .inner
+                    })
+                    .inner;
+                let gutter_bottom = (out.response.rect.bottom() + pad_v).max(ui.clip_rect().bottom());
+                let gutter_rect = egui::Rect::from_min_max(scroll_origin, egui::pos2(scroll_origin.x + gutter_w, gutter_bottom));
+                let gutter_radius = egui::CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 };
+                ui.painter().set(bg_idx, egui::Shape::rect_filled(gutter_rect, gutter_radius, t.window));
+                ui.painter().set(
+                    sep_idx,
+                    egui::Shape::line_segment(
+                        [egui::pos2(gutter_rect.right(), gutter_rect.top()), egui::pos2(gutter_rect.right(), gutter_rect.bottom())],
+                        egui::Stroke::new(1.0, t.separator),
+                    ),
+                );
+                let ends: Vec<bool> = out.galley.rows.iter().map(|r| r.ends_with_newline).collect();
+                let line_nums = row_line_numbers(&ends);
+                let clip = ui.clip_rect();
+                for (row, maybe_num) in out.galley.rows.iter().zip(line_nums) {
+                    if let Some(num) = maybe_num {
+                        let y = out.galley_pos.y + row.rect().center().y;
+                        let half_h = row.rect().height().max(12.0);
+                        if y + half_h >= clip.top() && y - half_h <= clip.bottom() {
+                            ui.painter().text(
+                                egui::pos2(gutter_rect.right() - 10.0, y),
+                                egui::Align2::RIGHT_CENTER,
+                                num.to_string(),
+                                gutter_font.clone(),
+                                t.text_dim,
+                            );
+                        }
+                    }
+                }
+                out
+            } else {
+                TextEdit::multiline(text)
+                    .id(id)
+                    .font(font.clone())
+                    .code_editor()
+                    .frame(egui::Frame::NONE)
+                    .desired_width(options.width)
+                    .desired_rows(desired_rows)
+                    .interactive(options.interactive)
+                    .event_filter(filter)
+                    .layouter(&mut layouter)
+                    .show(ui)
+            };
             if let Some(e) = edited {
                 let caret = out.galley.pos_from_cursor(CCursor::new(e.caret)).translate(out.galley_pos.to_vec2());
                 ui.scroll_to_rect(caret, None);

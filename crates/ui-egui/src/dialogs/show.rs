@@ -12,7 +12,6 @@ use super::names::{name_manager, paste_name};
 use super::paste::{paste_special, paste_special_shortcuts};
 use super::ref_edit::{RefLabel, SHEET_DELETED, end_pick, home_sheet_deleted, place_window, ref_edit, window_shown};
 use super::spelling::spelling;
-use super::tiger_script::tiger_script;
 use super::zoom::zoom;
 use super::{Dialog, Field, Json, Key, Map, RefPick, SheetApp, json, vec2};
 use gridcraft_engine::model::PageOrder;
@@ -198,6 +197,10 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         }
         return;
     }
+    if d.name == "tigerScript" {
+        show_tiger_script(app, ctx, d, home);
+        return;
+    }
     if d.name == "pasteSpecial" {
         paste_special_shortcuts(&mut d, ctx);
     }
@@ -211,7 +214,6 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         | "equation" => 520.0,
         "macros" => 480.0,
         "recommendedCharts" => 600.0,
-        "tigerScript" => 620.0,
         "analysisToolPak" => 420.0,
         "solver" => 460.0,
         "assignAction" => 440.0,
@@ -260,7 +262,6 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
                 "recommendedCharts" => recommended_charts(app, ui, &mut d, &mut confirm, &mut open),
                 "selectData" => select_data(app, ui, &mut d, &mut confirm, &mut open),
                 "commandSearch" => command_search(app, ui, &mut d, &mut confirm),
-                "tigerScript" => tiger_script(app, ui, &mut d, &mut open),
                 "goalSeek" => goal_seek(app, ui, &mut d, &mut confirm, &mut open),
                 "equation" => crate::equation::editor(app, ui, &mut d, &mut confirm, &mut open),
                 "pasteSpecial" => paste_special(app, ui, &mut d, &mut confirm, &mut open),
@@ -489,8 +490,6 @@ pub fn show(app: &mut SheetApp, ctx: &egui::Context) {
         // In Solver Options, Escape (or closing the window) cancels the options only.
         if in_solver_options(&d) {
             cancel_solver_options(&mut d);
-        } else if d.name == "tigerScript" && app.tiger_script.is_running() {
-            super::tiger_script::blocked_close_notice(app);
         } else {
             open = false;
             super::function_arguments::closed(app, &d);
@@ -657,6 +656,22 @@ fn form(app: &SheetApp, ui: &mut egui::Ui, d: &mut Dialog, confirm: &mut bool, o
         });
     }
     ok_cancel(ui, confirm, open);
+}
+
+fn show_tiger_script(app: &mut SheetApp, ctx: &egui::Context, mut d: Dialog, home: Option<u64>) {
+    let mut open = true;
+    super::tiger_script::window(app, ctx, &mut d, &mut open);
+    if app.ui_window() != home {
+        if let Some(keep) = if open { Some(d) } else { d.back.take().map(|b| *b) } {
+            app.return_dialog(home, keep);
+        }
+        return;
+    }
+    if open {
+        app.dialog = Some(d);
+    } else if let Some(back) = d.back.take() {
+        app.dialog = Some(*back);
+    }
 }
 
 fn show_create_from_selection(app: &mut SheetApp, ctx: &egui::Context, mut d: Dialog) {

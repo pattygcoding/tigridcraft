@@ -244,6 +244,24 @@ pub fn picker_item_label(item: &StoredTigerScriptSummary) -> String {
     }
 }
 
+/// Plain-text summary of the currently edited script's trigger and optional scope.
+pub fn active_trigger_description(trigger: TigerTrigger, scope_sheet: &str, scope_range: &str, lang: Language) -> String {
+    match trigger {
+        TigerTrigger::Manual => lang.tr("Trigger: Manual").to_string(),
+        TigerTrigger::Open => lang.tr("Trigger: Workbook open").to_string(),
+        TigerTrigger::Edit => {
+            let scope = TigerTriggerScope {
+                sheet: (!scope_sheet.trim().is_empty()).then(|| scope_sheet.trim().to_string()),
+                range: (!scope_range.trim().is_empty()).then(|| scope_range.trim().to_string()),
+            };
+            match scope.describe() {
+                Some(desc) => lang.tr_fill("Trigger: After cell edit ({scope})", &[("scope", &desc)]),
+                None => lang.tr("Trigger: After cell edit (any cell)").to_string(),
+            }
+        }
+    }
+}
+
 /// Builds the trust-gate prompt message for a workbook with `open_count` open handlers and
 /// `edit_count` after-edit handlers.
 pub fn trigger_notice_text(open_count: usize, edit_count: usize, lang: Language) -> String {
@@ -923,6 +941,19 @@ fn start_new_script(app: &mut SheetApp, has_stored_scripts: bool) {
     app.tiger_script.status = None;
 }
 
+/// Loads the starter example script into the editor without altering any stored workbook script.
+pub fn load_example_script(app: &mut SheetApp) {
+    let lang = app.ui.language;
+    app.tiger_script.selected_script = None;
+    app.tiger_script.script_name.clear();
+    app.tiger_script.trigger = TigerTrigger::Manual;
+    app.tiger_script.scope_sheet.clear();
+    app.tiger_script.scope_range.clear();
+    app.tiger_script.pending_overwrite = None;
+    app.tiger_script.source = DEFAULT_SOURCE.to_string();
+    app.tiger_script.status = Some(TigerScriptStatus::info(lang.tr("Loaded example script.")));
+}
+
 /// Starts running the script currently stored in `app.tiger_script.source` in the background
 /// against a copy-on-write snapshot of `app.session`.
 pub fn execute_active_script(app: &mut SheetApp) {
@@ -1121,139 +1152,428 @@ fn apply_event_run_feedback(app: &mut SheetApp, doc_uid: u64, summary: EventRunS
     }
 }
 
-/// Renders the `tigerScript` dialog body.
-pub(super) fn tiger_script(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, open: &mut bool) {
-    poll_active_script(app, Some(ui.ctx()));
+/// Renders the standalone shadowless `tigerScript` modal window with a flat backdrop scrim.
+pub(super) fn window(app: &mut SheetApp, ctx: &egui::Context, d: &mut Dialog, open: &mut bool) {
+    poll_active_script(app, Some(ctx));
+    let lang = app.ui.language;
+    let t = Tokens::get(ctx);
+    let screen = ctx.content_rect();
+    let pad_x = if screen.width() < 800.0 { 24.0 } else { 48.0 };
+    let pad_y = if screen.height() < 640.0 { 24.0 } else { 48.0 };
+    let modal_w = (screen.width() - pad_x).clamp(320.0, 920.0);
+    let modal_h = (screen.height() - pad_y).clamp(320.0, 660.0);
+
+    // Flat translucent backdrop scrim (no drop shadow on the modal itself).
+    let scrim = if t.dark { egui::Color32::from_black_alpha(128) } else { egui::Color32::from_black_alpha(72) };
+    egui::Area::new(egui::Id::unique("tiger_script_backdrop")).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
+        let (rect, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, scrim);
+    });
+
+    let frame = egui::Frame::new()
+        .fill(t.menu_bg)
+        .stroke(Stroke::new(1.0, t.separator))
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::ZERO)
+        .shadow(egui::Shadow::NONE);
+
+    egui::Window::new(lang.tr(&d.title))
+        .id(egui::Id::unique("dialog").with(&d.name))
+        .order(egui::Order::Middle)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+        .fixed_size(vec2(modal_w, modal_h))
+        .frame(frame)
+        .show(ctx, |ui| {
+            tiger_script_body(app, ui, d, open, modal_w, modal_h);
+        });
+
+    if crate::framework::escape_pressed(ctx) {
+        if app.tiger_script.is_running() {
+            blocked_close_notice(app);
+        } else {
+            *open = false;
+        }
+    }
+}
+
+fn tiger_script_body(app: &mut SheetApp, ui: &mut egui::Ui, d: &mut Dialog, open: &mut bool, modal_w: f32, modal_h: f32) {
     let lang = app.ui.language;
     let t = Tokens::get(ui.ctx());
     let stored = sync_with_workbook(app);
     let running = app.tiger_script.is_running();
     let stopping = app.tiger_script.is_stopping();
 
-    if let Some((notice, blocking)) = workbook_notice(&app.session, lang) {
-        let color = if blocking { t.danger } else { t.text_dim };
-        ui.add(egui::Label::new(egui::RichText::new(notice).color(color)).wrap());
-        ui.add_space(4.0);
-    }
+    // Consume Ctrl/Cmd+Enter before the code editor handles keys so it triggers Run cleanly.
+    let cmd_enter = !running && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
 
-    if let Some(doc) = app.session.active()
-        && app.tiger_script.event_scripts_disabled_for(doc)
-    {
-        let mut allow_clicked = false;
+    render_header(ui, lang, &t, running, open);
+
+    let pad_x: i8 = if modal_w < 780.0 { 16 } else { 20 };
+    let pad_top: i8 = 12;
+    let pad_bottom: i8 = 14;
+    let body_margin = egui::Margin { left: pad_x, right: pad_x, top: pad_top, bottom: pad_bottom };
+    let compact = modal_w < 820.0;
+
+    let mut run_action = if cmd_enter { ControlAction::Run } else { ControlAction::None };
+
+    let render_contents = |ui: &mut egui::Ui, app: &mut SheetApp, d: &mut Dialog, run_action: &mut ControlAction| {
+        if let Some((notice, blocking)) = workbook_notice(&app.session, lang) {
+            render_notice_strip(ui, &t, &notice, blocking, None, running);
+            ui.add_space(8.0);
+        }
+
+        if let Some(doc) = app.session.active()
+            && app.tiger_script.event_scripts_disabled_for(doc)
+        {
+            let msg = lang.tr("Automatic event scripts are disabled for this workbook.");
+            let allow_label = lang.tr("Allow for session");
+            if render_notice_strip(ui, &t, msg, false, Some(allow_label), running) {
+                allow_events_for_active(app, Some(ui.ctx()));
+            }
+            ui.add_space(8.0);
+        }
+
+        render_script_bar(app, ui, lang, &t, &stored, running, compact);
+
+        if !running {
+            render_overwrite_confirm(app, ui, lang, &t);
+        }
+        render_status_line(app, ui, lang, &t, running);
+
+        ui.add_space(10.0);
+
+        // Allocate remaining vertical space cleanly between Editor (largest surface) and Output.
+        let remaining = ui.available_height();
+        let fixed_chrome = 104.0; // editor label + action row + output label + spacing
+        let flex = (remaining - fixed_chrome).max(180.0);
+        let output_h = (flex * 0.30).clamp(86.0, 140.0);
+        let editor_h = (flex - output_h).max(110.0);
+
+        // Editor header row.
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(lang.tr("Automatic event scripts are disabled for this workbook.")).small().color(t.text_dim));
-            if ui.add_enabled(!running, egui::Button::new(lang.tr("Allow for session")).min_size(vec2(108.0, 22.0))).clicked() {
-                allow_clicked = true;
+            ui.label(egui::RichText::new(lang.tr("Script")).font(theme::ui_bold(13.0)).color(t.text));
+            if let Some(selected) = &app.tiger_script.selected_script {
+                ui.label(egui::RichText::new(format!("· {selected}")).font(theme::ui_font(12.0)).color(t.text_dim));
+            }
+            if running {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let live = if stopping { lang.tr("Stopping…") } else { lang.tr("Running…") };
+                    let lbl = ui.label(egui::RichText::new(live).font(theme::ui_font(12.0)).color(t.text_dim));
+                    ui.ctx().accesskit_node_builder(lbl.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                });
             }
         });
         ui.add_space(4.0);
-        if allow_clicked {
-            allow_events_for_active(app, Some(ui.ctx()));
+
+        let edit_id = ui.scope_id().with("tiger-script-source");
+        let editor_focused = !running && ui.memory(|m| m.has_focus(edit_id));
+        let editor_stroke = if editor_focused { Stroke::new(1.5, t.accent) } else { Stroke::new(1.0, t.input_border) };
+        let line_height = 20.0;
+        let desired_rows = ((editor_h - 20.0) / line_height).floor().max(5.0) as usize;
+        let mut editor_resp = None;
+        egui::Frame::new().fill(t.input_bg).stroke(editor_stroke).corner_radius(6.0).inner_margin(egui::Margin::ZERO).show(ui, |ui| {
+            let options = FieldOptions {
+                max_height: editor_h,
+                min_height: editor_h,
+                desired_rows,
+                font_size: Some(13.0),
+                line_height: Some(line_height),
+                line_numbers: true,
+                interactive: !running,
+                name: lang.tr("Tiger script source"),
+                ..FieldOptions::new(Lang::Tiger)
+            };
+            editor_resp = Some(code_editor::code_field(ui, edit_id, &mut app.tiger_script.source, &options).response);
+        });
+        if let Some(resp) = editor_resp
+            && !running
+            && !d.focus_initialized
+        {
+            resp.request_focus();
+            d.focus_initialized = true;
         }
-    }
 
-    render_script_manager(app, ui, lang, &stored, running);
-    ui.add_space(4.0);
-    render_trigger_row(app, ui, lang, running);
-    if !running {
-        render_overwrite_confirm(app, ui, lang);
-    }
-    render_status_line(app, ui, lang, running);
+        ui.add_space(8.0);
+        let focus_stop = app.tiger_script.active_run.as_mut().is_some_and(|active| std::mem::take(&mut active.focus_stop));
+        let controls = ControlsState { running, stopping, focus_stop, has_output: app.tiger_script.last_run.is_some() };
+        let clicked = render_action_row(ui, lang, &t, controls);
+        if !matches!(clicked, ControlAction::None) {
+            *run_action = clicked;
+        }
 
-    ui.add_space(4.0);
-    ui.label(lang.tr("Script:"));
-    let edit_id = ui.scope_id().with("tiger-script-source");
-    let row_h = ui.ctx().fonts_mut(|f| f.row_height(&code_editor::font()));
-    let mut editor_resp = None;
-    egui::Frame::new().fill(t.input_bg).stroke(egui::Stroke::new(1.0, t.input_border)).corner_radius(4.0).inner_margin(4.0).show(ui, |ui| {
-        let options =
-            FieldOptions { max_height: row_h * 12.0, interactive: !running, name: lang.tr("Tiger script source"), ..FieldOptions::new(Lang::Tiger) };
-        editor_resp = Some(code_editor::code_field(ui, edit_id, &mut app.tiger_script.source, &options).response);
+        ui.add_space(10.0);
+        render_output(ui, lang, &t, running, stopping, app.tiger_script.last_run.as_ref(), output_h);
+    };
+
+    egui::Frame::NONE.inner_margin(body_margin).show(ui, |ui| {
+        if modal_h < 500.0 {
+            egui::ScrollArea::vertical().id_salt("tiger-script-modal-scroll").auto_shrink([false, false]).show(ui, |ui| {
+                render_contents(ui, app, d, &mut run_action);
+            });
+        } else {
+            render_contents(ui, app, d, &mut run_action);
+        }
     });
-    if let Some(resp) = editor_resp
-        && !running
-        && !d.focus_initialized
-    {
-        resp.request_focus();
-        d.focus_initialized = true;
-    }
 
-    ui.add_space(8.0);
-    let focus_stop = app.tiger_script.active_run.as_mut().is_some_and(|active| std::mem::take(&mut active.focus_stop));
-    let controls = ControlsState { running, stopping, focus_stop, has_output: app.tiger_script.last_run.is_some() };
-    match render_controls(ui, lang, controls, open) {
+    match run_action {
         ControlAction::None => {}
         ControlAction::Run => start_active_script(app, Some(ui.ctx().clone())),
         ControlAction::Stop => stop_active_script(app),
         ControlAction::Clear => app.tiger_script.last_run = None,
+        ControlAction::LoadExample => load_example_script(app),
     }
-
-    ui.add_space(6.0);
-    ui.separator();
-    ui.add_space(4.0);
-    render_output(ui, lang, app.tiger_script.is_running(), app.tiger_script.is_stopping(), app.tiger_script.last_run.as_ref());
 }
 
-fn render_script_manager(app: &mut SheetApp, ui: &mut egui::Ui, lang: Language, stored: &[StoredTigerScriptSummary], running: bool) {
+fn render_header(ui: &mut egui::Ui, lang: Language, t: &Tokens, running: bool, open: &mut bool) {
+    let header_resp = egui::Frame::NONE.inner_margin(egui::Margin { left: 20, right: 16, top: 14, bottom: 12 }).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        egui::containers::Sides::new().shrink_left().show(
+            ui,
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(egui::RichText::new(lang.tr("Tiger Script")).font(theme::ui_bold(18.0)).color(t.text));
+                    ui.label(
+                        egui::RichText::new(lang.tr("Run Tiger scripts through the workbook command registry."))
+                            .font(theme::ui_font(12.5))
+                            .color(t.text_dim),
+                    );
+                });
+            },
+            |ui| {
+                let close_enabled = !running;
+                ui.add_enabled_ui(close_enabled, |ui| {
+                    let (rect, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                    if close_enabled {
+                        if resp.is_pointer_button_down_on() {
+                            ui.painter().rect_filled(rect, 4.0, t.pressed);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(rect, 4.0, t.hover);
+                        }
+                        if resp.has_focus() {
+                            ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+                        }
+                    }
+                    let icon_color = if close_enabled { t.text_dim } else { t.text_disabled };
+                    icons::paint(ui.painter(), egui::Rect::from_center_size(rect.center(), vec2(14.0, 14.0)), Icon::Close, icon_color);
+                    let close_name = lang.tr("Close");
+                    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, close_enabled, close_name));
+                    if resp.on_hover_text(close_name).clicked() && close_enabled {
+                        *open = false;
+                    }
+                });
+            },
+        );
+    });
+    let r = header_resp.response.rect;
+    ui.painter().line_segment([egui::pos2(r.left(), r.bottom()), egui::pos2(r.right(), r.bottom())], Stroke::new(1.0, t.separator));
+}
+
+fn render_notice_strip(ui: &mut egui::Ui, t: &Tokens, message: &str, blocking: bool, action_label: Option<&str>, running: bool) -> bool {
+    let mut action_clicked = false;
+    let (bg, border, text_color) = if blocking {
+        (t.notice_warn_bg, t.danger, t.danger)
+    } else if action_label.is_some() {
+        (t.notice_info_bg, t.notice_info_border, t.text)
+    } else {
+        (t.notice_warn_bg, t.notice_warn_border, t.text)
+    };
+    egui::Frame::new().fill(bg).stroke(Stroke::new(1.0, border)).corner_radius(6.0).inner_margin(egui::Margin::symmetric(12, 7)).show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
+        if let Some(label) = action_label {
+            egui::containers::Sides::new().shrink_left().wrap().show(
+                ui,
+                |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(message).font(theme::ui_font(12.0)).color(text_color)).wrap());
+                },
+                |ui| {
+                    if ui
+                        .add_enabled(
+                            !running,
+                            egui::Button::new(egui::RichText::new(label).font(theme::ui_font(12.0)).color(t.text))
+                                .fill(t.menu_bg)
+                                .stroke(Stroke::new(1.0, t.input_border))
+                                .corner_radius(4.0)
+                                .min_size(vec2(112.0, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        action_clicked = true;
+                    }
+                },
+            );
+        } else {
+            ui.add(egui::Label::new(egui::RichText::new(message).font(theme::ui_font(12.0)).color(text_color)).wrap());
+        }
+    });
+    action_clicked
+}
+
+fn render_script_bar(
+    app: &mut SheetApp,
+    ui: &mut egui::Ui,
+    lang: Language,
+    t: &Tokens,
+    stored: &[StoredTigerScriptSummary],
+    running: bool,
+    compact: bool,
+) {
     let mut load_name: Option<String> = None;
     let mut new_clicked = false;
     let mut save_clicked = false;
     let mut delete_name: Option<String> = None;
+    let mut picked_trigger: Option<TigerTrigger> = None;
+    let mut scope_submitted = false;
 
-    ui.add_enabled_ui(!running, |ui| {
-        ui.horizontal(|ui| {
-            let saved_label = ui.label(lang.tr("Saved:"));
-            let selected_item =
-                app.tiger_script.selected_script.as_deref().and_then(|sel| stored.iter().find(|item| item.name.eq_ignore_ascii_case(sel)));
-            let picker_text = match (selected_item, &app.tiger_script.selected_script, stored.is_empty()) {
-                (Some(item), _, _) => picker_item_label(item),
-                (None, Some(name), _) => name.clone(),
-                (None, None, true) => lang.tr("No saved scripts").to_string(),
-                (None, None, false) => lang.tr("Unsaved script").to_string(),
-            };
-            let combo = egui::ComboBox::from_id_salt("tiger-script-picker").width(175.0).selected_text(picker_text).show_ui(ui, |ui| {
-                let new_selected = app.tiger_script.selected_script.is_none();
-                if ui.selectable_label(new_selected, lang.tr("New script")).clicked() {
-                    new_clicked = true;
-                }
-                for item in stored {
-                    let selected = app.tiger_script.selected_script.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&item.name));
-                    if ui.selectable_label(selected, picker_item_label(item)).clicked() {
-                        load_name = Some(item.name.clone());
+    egui::Frame::new().fill(t.window).stroke(Stroke::new(1.0, t.separator)).corner_radius(6.0).inner_margin(egui::Margin::symmetric(12, 10)).show(
+        ui,
+        |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add_enabled_ui(!running, |ui| {
+                // Row 1: Saved picker, Name input, Save & Delete actions.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let saved_label = ui.label(egui::RichText::new(lang.tr("Saved:")).font(theme::ui_font(12.0)).color(t.text_dim));
+                    let selected_item =
+                        app.tiger_script.selected_script.as_deref().and_then(|sel| stored.iter().find(|item| item.name.eq_ignore_ascii_case(sel)));
+                    let picker_text = match (selected_item, &app.tiger_script.selected_script, stored.is_empty()) {
+                        (Some(item), _, _) => picker_item_label(item),
+                        (None, Some(name), _) => name.clone(),
+                        (None, None, true) => lang.tr("No saved scripts").to_string(),
+                        (None, None, false) => lang.tr("Unsaved script").to_string(),
+                    };
+                    let picker_w = if compact { 165.0 } else { 215.0 };
+                    let combo = egui::ComboBox::from_id_salt("tiger-script-picker").width(picker_w).selected_text(picker_text).show_ui(ui, |ui| {
+                        let new_selected = app.tiger_script.selected_script.is_none();
+                        if ui.selectable_label(new_selected, lang.tr("New script")).clicked() {
+                            new_clicked = true;
+                        }
+                        for item in stored {
+                            let selected = app.tiger_script.selected_script.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&item.name));
+                            if ui.selectable_label(selected, picker_item_label(item)).clicked() {
+                                load_name = Some(item.name.clone());
+                            }
+                        }
+                    });
+                    let combo_resp = combo.response.labelled_by(saved_label.id);
+                    combo_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, !running, lang.tr("Saved scripts")));
+
+                    ui.add_space(4.0);
+                    let name_label = ui.label(egui::RichText::new(lang.tr("Name:")).font(theme::ui_font(12.0)).color(t.text_dim));
+                    let actions_reserve = 152.0;
+                    let name_w = (ui.available_width() - actions_reserve).clamp(110.0, 460.0);
+                    let name_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut app.tiger_script.script_name)
+                                .id_salt("tiger-script-name")
+                                .desired_width(name_w)
+                                .hint_text(lang.tr("Script name")),
+                        )
+                        .labelled_by(name_label.id);
+                    if name_resp.changed() {
+                        app.tiger_script.pending_overwrite = None;
                     }
-                }
+
+                    let has_doc = app.session.active().is_some();
+                    let trimmed = app.tiger_script.script_name.trim().to_string();
+                    let can_save = has_doc && !trimmed.is_empty();
+                    let delete_target = app
+                        .tiger_script
+                        .selected_script
+                        .clone()
+                        .or_else(|| stored.iter().find(|s| s.name.eq_ignore_ascii_case(&trimmed)).map(|s| s.name.clone()));
+                    let can_delete = has_doc && delete_target.is_some();
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let del_color = if can_delete && !running { t.danger } else { t.text_disabled };
+                        if ui
+                            .add_enabled(
+                                can_delete,
+                                egui::Button::new(egui::RichText::new(lang.tr("Delete")).font(theme::ui_font(12.5)).color(del_color))
+                                    .fill(egui::Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0, t.input_border))
+                                    .corner_radius(4.0)
+                                    .min_size(vec2(64.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            delete_name = delete_target;
+                        }
+                        if ui
+                            .add_enabled(
+                                can_save,
+                                egui::Button::new(egui::RichText::new(lang.tr("Save")).font(theme::ui_font(12.5)).color(if can_save && !running {
+                                    t.text
+                                } else {
+                                    t.text_disabled
+                                }))
+                                .fill(t.menu_bg)
+                                .stroke(Stroke::new(1.0, t.input_border))
+                                .corner_radius(4.0)
+                                .min_size(vec2(60.0, 26.0)),
+                            )
+                            .clicked()
+                        {
+                            save_clicked = true;
+                        }
+                    });
+                });
+
+                ui.add_space(8.0);
+
+                // Row 2: Runs on picker, conditional scope fields, and plain-text active trigger summary.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let runs_on_label = ui.label(egui::RichText::new(lang.tr("Runs on:")).font(theme::ui_font(12.0)).color(t.text_dim));
+                    let current = app.tiger_script.trigger;
+                    let combo =
+                        egui::ComboBox::from_id_salt("tiger-script-trigger").width(142.0).selected_text(lang.tr(current.label())).show_ui(ui, |ui| {
+                            for choice in [TigerTrigger::Manual, TigerTrigger::Open, TigerTrigger::Edit] {
+                                if ui.selectable_label(current == choice, lang.tr(choice.label())).clicked() && choice != current {
+                                    picked_trigger = Some(choice);
+                                }
+                            }
+                        });
+                    let combo_resp = combo.response.labelled_by(runs_on_label.id);
+                    combo_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, !running, lang.tr("Runs on")));
+
+                    if app.tiger_script.trigger == TigerTrigger::Edit {
+                        ui.add_space(4.0);
+                        let sheet_label = ui.label(egui::RichText::new(lang.tr("Sheet:")).font(theme::ui_font(12.0)).color(t.text_dim));
+                        let sheet_resp = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut app.tiger_script.scope_sheet)
+                                    .id_salt("tiger-script-scope-sheet")
+                                    .desired_width(if compact { 88.0 } else { 112.0 })
+                                    .hint_text(lang.tr("Any sheet")),
+                            )
+                            .labelled_by(sheet_label.id);
+                        ui.add_space(2.0);
+                        let range_label = ui.label(egui::RichText::new(lang.tr("Range:")).font(theme::ui_font(12.0)).color(t.text_dim));
+                        let range_resp = ui
+                            .add(
+                                egui::TextEdit::singleline(&mut app.tiger_script.scope_range)
+                                    .id_salt("tiger-script-scope-range")
+                                    .desired_width(if compact { 88.0 } else { 112.0 })
+                                    .hint_text(lang.tr("Any cell")),
+                            )
+                            .labelled_by(range_label.id);
+                        if (sheet_resp.lost_focus() || range_resp.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            scope_submitted = true;
+                        }
+                    }
+
+                    let trigger_summary =
+                        active_trigger_description(app.tiger_script.trigger, &app.tiger_script.scope_sheet, &app.tiger_script.scope_range, lang);
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(trigger_summary).font(theme::ui_font(12.0)).color(t.text_dim));
+                });
             });
-            let combo_resp = combo.response.labelled_by(saved_label.id);
-            combo_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, !running, lang.tr("Saved scripts")));
-
-            let name_label = ui.label(lang.tr("Name:"));
-            let name_resp = ui.add(
-                egui::TextEdit::singleline(&mut app.tiger_script.script_name)
-                    .id_salt("tiger-script-name")
-                    .desired_width(135.0)
-                    .hint_text(lang.tr("Script name")),
-            );
-            let name_resp = name_resp.labelled_by(name_label.id);
-            if name_resp.changed() {
-                app.tiger_script.pending_overwrite = None;
-            }
-
-            let has_doc = app.session.active().is_some();
-            let trimmed = app.tiger_script.script_name.trim().to_string();
-            if ui.add_enabled(has_doc && !trimmed.is_empty(), egui::Button::new(lang.tr("Save")).min_size(vec2(58.0, 26.0))).clicked() {
-                save_clicked = true;
-            }
-
-            let delete_target = app
-                .tiger_script
-                .selected_script
-                .clone()
-                .or_else(|| stored.iter().find(|s| s.name.eq_ignore_ascii_case(&trimmed)).map(|s| s.name.clone()));
-            if ui.add_enabled(has_doc && delete_target.is_some(), egui::Button::new(lang.tr("Delete")).min_size(vec2(64.0, 26.0))).clicked() {
-                delete_name = delete_target;
-            }
-        });
-    });
+        },
+    );
 
     if running {
         return;
@@ -1270,58 +1590,9 @@ fn render_script_manager(app: &mut SheetApp, ui: &mut egui::Ui, lang: Language, 
     if let Some(name) = delete_name {
         delete_active_script(app, &name);
     }
-}
 
-fn render_trigger_row(app: &mut SheetApp, ui: &mut egui::Ui, lang: Language, running: bool) {
-    let mut picked_trigger: Option<TigerTrigger> = None;
-    let mut scope_submitted = false;
-
-    ui.add_enabled_ui(!running, |ui| {
-        ui.horizontal(|ui| {
-            let runs_on_label = ui.label(lang.tr("Runs on:"));
-            let current = app.tiger_script.trigger;
-            let combo = egui::ComboBox::from_id_salt("tiger-script-trigger").width(135.0).selected_text(lang.tr(current.label())).show_ui(ui, |ui| {
-                for choice in [TigerTrigger::Manual, TigerTrigger::Open, TigerTrigger::Edit] {
-                    if ui.selectable_label(current == choice, lang.tr(choice.label())).clicked() && choice != current {
-                        picked_trigger = Some(choice);
-                    }
-                }
-            });
-            let combo_resp = combo.response.labelled_by(runs_on_label.id);
-            combo_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, !running, lang.tr("Runs on")));
-
-            if app.tiger_script.trigger == TigerTrigger::Edit {
-                let sheet_label = ui.label(lang.tr("Sheet:"));
-                let sheet_resp = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut app.tiger_script.scope_sheet)
-                            .id_salt("tiger-script-scope-sheet")
-                            .desired_width(105.0)
-                            .hint_text(lang.tr("Any sheet")),
-                    )
-                    .labelled_by(sheet_label.id);
-                let range_label = ui.label(lang.tr("Range:"));
-                let range_resp = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut app.tiger_script.scope_range)
-                            .id_salt("tiger-script-scope-range")
-                            .desired_width(120.0)
-                            .hint_text(lang.tr("Any cell")),
-                    )
-                    .labelled_by(range_label.id);
-                if (sheet_resp.lost_focus() || range_resp.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter)) {
-                    scope_submitted = true;
-                }
-            }
-        });
-    });
-
-    if running {
-        return;
-    }
     let editing_selected =
         app.tiger_script.selected_script.as_deref().is_some_and(|sel| sel.eq_ignore_ascii_case(app.tiger_script.script_name.trim()));
-
     if let Some(next_trigger) = picked_trigger {
         app.tiger_script.trigger = next_trigger;
         if next_trigger != TigerTrigger::Edit {
@@ -1336,35 +1607,54 @@ fn render_trigger_row(app: &mut SheetApp, ui: &mut egui::Ui, lang: Language, run
     }
 }
 
-fn render_overwrite_confirm(app: &mut SheetApp, ui: &mut egui::Ui, lang: Language) {
+fn render_overwrite_confirm(app: &mut SheetApp, ui: &mut egui::Ui, lang: Language, t: &Tokens) {
     let Some(existing) = app.tiger_script.pending_overwrite.clone() else {
         return;
     };
-    let t = Tokens::get(ui.ctx());
-    ui.add_space(4.0);
+    ui.add_space(8.0);
     let mut replace_clicked = false;
     let mut cancel_clicked = false;
     egui::Frame::new()
         .fill(t.notice_warn_bg)
-        .stroke(egui::Stroke::new(1.0, t.notice_warn_border))
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(8, 5))
+        .stroke(Stroke::new(1.0, t.notice_warn_border))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(12, 7))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let prompt = lang.tr_fill("Script “{name}” already exists. Replace it?", &[("name", &existing)]);
-                let lbl = ui.label(egui::RichText::new(prompt).color(t.text));
-                ui.ctx().accesskit_node_builder(lbl.id, |node| node.set_live(egui::accesskit::Live::Polite));
-                if ui
-                    .add(egui::Button::new(egui::RichText::new(lang.tr("Replace")).color(t.on_accent)).fill(t.accent).min_size(vec2(68.0, 24.0)))
-                    .clicked()
-                {
-                    replace_clicked = true;
-                }
-                if ui.add(egui::Button::new(lang.tr("Cancel")).min_size(vec2(64.0, 24.0))).clicked() {
-                    cancel_clicked = true;
-                }
-            });
+            egui::containers::Sides::new().shrink_left().wrap().show(
+                ui,
+                |ui| {
+                    let prompt = lang.tr_fill("Script “{name}” already exists. Replace it?", &[("name", &existing)]);
+                    let lbl = ui.add(egui::Label::new(egui::RichText::new(prompt).font(theme::ui_font(12.5)).color(t.text)).wrap());
+                    ui.ctx().accesskit_node_builder(lbl.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                },
+                |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new(lang.tr("Replace")).font(theme::ui_bold(12.0)).color(t.danger))
+                                .fill(t.menu_bg)
+                                .stroke(Stroke::new(1.0, t.danger))
+                                .corner_radius(4.0)
+                                .min_size(vec2(72.0, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        replace_clicked = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new(lang.tr("Cancel")).font(theme::ui_font(12.0)).color(t.text))
+                                .fill(t.menu_bg)
+                                .stroke(Stroke::new(1.0, t.input_border))
+                                .corner_radius(4.0)
+                                .min_size(vec2(64.0, 24.0)),
+                        )
+                        .clicked()
+                    {
+                        cancel_clicked = true;
+                    }
+                },
+            );
         });
     if replace_clicked {
         save_active_script(app, true);
@@ -1373,19 +1663,28 @@ fn render_overwrite_confirm(app: &mut SheetApp, ui: &mut egui::Ui, lang: Languag
     }
 }
 
-fn render_status_line(app: &mut SheetApp, ui: &mut egui::Ui, lang: Language, running: bool) {
+fn render_status_line(app: &mut SheetApp, ui: &mut egui::Ui, lang: Language, t: &Tokens, running: bool) {
     let Some(status) = app.tiger_script.status.clone() else {
         return;
     };
-    let t = Tokens::get(ui.ctx());
     let has_undo = !running && app.tiger_script.deleted_backup.is_some();
     let mut undo_clicked = false;
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
         let color = if status.is_error { t.danger } else { t.text_dim };
-        let lbl = ui.add(egui::Label::new(egui::RichText::new(&status.text).small().color(color)).wrap());
+        let lbl = ui.add(egui::Label::new(egui::RichText::new(&status.text).font(theme::ui_font(12.0)).color(color)).wrap());
         ui.ctx().accesskit_node_builder(lbl.id, |node| node.set_live(egui::accesskit::Live::Polite));
-        if has_undo && ui.add(egui::Button::new(lang.tr("Restore deleted")).min_size(vec2(96.0, 24.0))).clicked() {
+        if has_undo
+            && ui
+                .add(
+                    egui::Button::new(egui::RichText::new(lang.tr("Restore deleted")).font(theme::ui_font(12.0)).color(t.text))
+                        .fill(t.window)
+                        .stroke(Stroke::new(1.0, t.input_border))
+                        .corner_radius(4.0)
+                        .min_size(vec2(104.0, 24.0)),
+                )
+                .clicked()
+        {
             undo_clicked = true;
         }
     });
@@ -1406,18 +1705,24 @@ enum ControlAction {
     Run,
     Stop,
     Clear,
+    LoadExample,
 }
 
-fn render_controls(ui: &mut egui::Ui, lang: Language, state: ControlsState, open: &mut bool) -> ControlAction {
-    let t = Tokens::get(ui.ctx());
-    let cmd_enter = !state.running && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Enter));
-    let mut action = if cmd_enter { ControlAction::Run } else { ControlAction::None };
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+fn render_action_row(ui: &mut egui::Ui, lang: Language, t: &Tokens, state: ControlsState) -> ControlAction {
+    let mut action = ControlAction::None;
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 32.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+
+        // Anchored primary action: Run when idle, Stop while running.
         if state.running {
             let stop_label = if state.stopping { lang.tr("Stopping…") } else { lang.tr("Stop") };
             let stop_btn = ui.add_enabled(
                 !state.stopping,
-                egui::Button::new(egui::RichText::new(stop_label).color(t.danger)).stroke(egui::Stroke::new(1.0, t.danger)).min_size(vec2(68.0, 0.0)),
+                egui::Button::new(egui::RichText::new(stop_label).font(theme::ui_bold(13.0)).color(t.danger))
+                    .fill(t.menu_bg)
+                    .stroke(Stroke::new(1.5, t.danger))
+                    .corner_radius(5.0)
+                    .min_size(vec2(92.0, 30.0)),
             );
             if state.focus_stop {
                 stop_btn.request_focus();
@@ -1426,17 +1731,54 @@ fn render_controls(ui: &mut egui::Ui, lang: Language, state: ControlsState, open
                 action = ControlAction::Stop;
             }
         } else {
-            let run_btn = ui.add(egui::Button::new(egui::RichText::new(lang.tr("Run")).color(t.on_accent)).fill(t.accent).min_size(vec2(68.0, 0.0)));
+            let run_btn = ui.add(
+                egui::Button::new(egui::RichText::new(lang.tr("Run")).font(theme::ui_bold(13.0)).color(t.on_accent))
+                    .fill(t.accent)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(5.0)
+                    .min_size(vec2(92.0, 30.0)),
+            );
             if run_btn.clicked() {
                 action = ControlAction::Run;
             }
         }
-        if ui.add_enabled(!state.running && state.has_output, egui::Button::new(lang.tr("Clear")).min_size(vec2(64.0, 0.0))).clicked() {
+
+        // Quiet secondary editor controls: Clear and Load example.
+        let clear_enabled = !state.running && state.has_output;
+        let clear_resp = ui.add_enabled(
+            clear_enabled,
+            egui::Button::new(egui::RichText::new(lang.tr("Clear")).font(theme::ui_font(12.5)).color(if clear_enabled {
+                t.text
+            } else {
+                t.text_disabled
+            }))
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0, t.separator))
+            .corner_radius(5.0)
+            .min_size(vec2(64.0, 28.0)),
+        );
+        if clear_resp.on_hover_text(lang.tr("Clear output")).clicked() {
             action = ControlAction::Clear;
         }
-        if ui.add_enabled(!state.running, egui::Button::new(lang.tr("Close")).min_size(vec2(64.0, 0.0))).clicked() {
-            *open = false;
+
+        let example_enabled = !state.running;
+        let example_resp = ui.add_enabled(
+            example_enabled,
+            egui::Button::new(egui::RichText::new(lang.tr("Load example")).font(theme::ui_font(12.5)).color(if example_enabled {
+                t.text
+            } else {
+                t.text_disabled
+            }))
+            .fill(egui::Color32::TRANSPARENT)
+            .stroke(Stroke::new(1.0, t.separator))
+            .corner_radius(5.0)
+            .min_size(vec2(96.0, 28.0)),
+        );
+        if example_resp.on_hover_text(lang.tr("Load the starter example script")).clicked() {
+            action = ControlAction::LoadExample;
         }
+
+        // Left-aligned keyboard hint in UI sans.
         let hint = if state.running {
             lang.tr("Stop cancels without changing the workbook.")
         } else if ui.ctx().os() == egui::os::OperatingSystem::Mac {
@@ -1445,19 +1787,19 @@ fn render_controls(ui: &mut egui::Ui, lang: Language, state: ControlsState, open
             lang.tr("Ctrl+Enter to run")
         };
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new(hint).small().color(t.text_dim));
+            ui.label(egui::RichText::new(hint).font(theme::ui_font(12.0)).color(t.text_dim));
         });
     });
     action
 }
 
-fn render_output(ui: &mut egui::Ui, lang: Language, running: bool, stopping: bool, last_run: Option<&TigerScriptRun>) {
-    let t = Tokens::get(ui.ctx());
+fn render_output(ui: &mut egui::Ui, lang: Language, t: &Tokens, running: bool, stopping: bool, last_run: Option<&TigerScriptRun>, output_h: f32) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(lang.tr("Output")).strong());
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.label(egui::RichText::new(lang.tr("Output")).font(theme::ui_bold(13.0)).color(t.text));
         if running {
             let status = if stopping { lang.tr("Stopping…") } else { lang.tr("Running…") };
-            ui.label(egui::RichText::new(status).small().color(t.text_dim));
+            ui.label(egui::RichText::new(status).font(theme::ui_font(12.0)).color(t.text_dim));
         } else if let Some(run) = last_run {
             let (status, color) = match run {
                 TigerScriptRun::Ok { changed: true, .. } => (lang.tr("Completed — workbook changed"), t.text_dim),
@@ -1465,28 +1807,38 @@ fn render_output(ui: &mut egui::Ui, lang: Language, running: bool, stopping: boo
                 TigerScriptRun::Stopped { .. } => (lang.tr("Stopped"), t.text_dim),
                 TigerScriptRun::Err { .. } => (lang.tr("Failed — changes rolled back"), t.danger),
             };
-            ui.label(egui::RichText::new(status).small().color(color));
+            ui.label(egui::RichText::new(status).font(theme::ui_font(12.0)).color(color));
         }
     });
     ui.add_space(4.0);
-    egui::Frame::new().fill(t.input_bg).stroke(egui::Stroke::new(1.0, t.input_border)).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        egui::ScrollArea::vertical().id_salt("tiger-script-output").max_height(150.0).auto_shrink([false, true]).show(ui, |ui| {
-            render_output_body(ui, lang, running, last_run);
-        });
-    });
+    let is_err = !running && matches!(last_run, Some(TigerScriptRun::Err { .. }));
+    let border = if is_err { t.danger } else { t.separator };
+    egui::Frame::new().fill(t.input_bg).stroke(Stroke::new(1.0, border)).corner_radius(6.0).inner_margin(egui::Margin::symmetric(12, 10)).show(
+        ui,
+        |ui| {
+            ui.set_min_width(ui.available_width());
+            let scroll_h = (output_h - 20.0).max(56.0);
+            egui::ScrollArea::vertical()
+                .id_salt("tiger-script-output")
+                .min_scrolled_height(scroll_h)
+                .max_height(scroll_h)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    render_output_body(ui, lang, t, running, last_run);
+                });
+        },
+    );
 }
 
-fn render_output_body(ui: &mut egui::Ui, lang: Language, running: bool, last_run: Option<&TigerScriptRun>) {
-    let t = Tokens::get(ui.ctx());
+fn render_output_body(ui: &mut egui::Ui, lang: Language, t: &Tokens, running: bool, last_run: Option<&TigerScriptRun>) {
     let mono = code_editor::font();
     if running {
-        ui.label(egui::RichText::new(lang.tr("Waiting for script to finish.")).color(t.text_dim));
+        ui.label(egui::RichText::new(lang.tr("Waiting for script to finish.")).font(theme::ui_font(12.5)).color(t.text_dim));
         return;
     }
     match last_run {
         None => {
-            ui.label(egui::RichText::new(lang.tr("Run the script to see output.")).color(t.text_dim));
+            ui.label(egui::RichText::new(lang.tr("Run a script to see output.")).font(theme::ui_font(12.5)).color(t.text_dim));
         }
         Some(TigerScriptRun::Ok { output, return_value, .. }) => {
             if !output.is_empty() {
@@ -1494,29 +1846,31 @@ fn render_output_body(ui: &mut egui::Ui, lang: Language, running: bool, last_run
             }
             if let Some(val) = return_value {
                 if !output.is_empty() {
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                 }
-                ui.label(egui::RichText::new(lang.tr("Return value:")).small().color(t.text_dim));
+                ui.label(egui::RichText::new(lang.tr("Return value")).font(theme::ui_font(11.5)).color(t.text_dim));
                 ui.add(egui::Label::new(egui::RichText::new(format_return_value(val)).font(mono).color(t.text)).wrap());
             }
             if output.is_empty() && return_value.is_none() {
-                ui.label(egui::RichText::new(lang.tr("No output.")).color(t.text_dim));
+                ui.label(egui::RichText::new(lang.tr("No output.")).font(theme::ui_font(12.5)).color(t.text_dim));
             }
         }
         Some(TigerScriptRun::Stopped { output }) => {
             if !output.is_empty() {
-                ui.label(egui::RichText::new(lang.tr("Output before stop:")).small().color(t.text_dim));
+                ui.label(egui::RichText::new(lang.tr("Output before stop")).font(theme::ui_font(11.5)).color(t.text_dim));
+                ui.add_space(2.0);
                 ui.add(egui::Label::new(egui::RichText::new(output).font(mono).color(t.text)).wrap());
             } else {
-                ui.label(egui::RichText::new(lang.tr("No output before stop.")).color(t.text_dim));
+                ui.label(egui::RichText::new(lang.tr("No output before stop.")).font(theme::ui_font(12.5)).color(t.text_dim));
             }
         }
         Some(TigerScriptRun::Err { kind, origin, message, output }) => {
             let summary = format_failure_summary(kind, origin, message);
-            ui.add(egui::Label::new(egui::RichText::new(summary).color(t.danger)).wrap());
+            ui.add(egui::Label::new(egui::RichText::new(summary).font(theme::ui_font(12.5)).color(t.danger)).wrap());
             if !output.is_empty() {
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(lang.tr("Output before error:")).small().color(t.text_dim));
+                ui.add_space(8.0);
+                ui.label(egui::RichText::new(lang.tr("Output before error")).font(theme::ui_font(11.5)).color(t.text_dim));
+                ui.add_space(2.0);
                 ui.add(egui::Label::new(egui::RichText::new(output).font(mono).color(t.text)).wrap());
             }
         }
@@ -1561,6 +1915,14 @@ mod tests {
             scope: Some(TigerTriggerScope { sheet: Some("Sales".into()), range: Some("B2:C5".into()) }),
         };
         assert_eq!(picker_item_label(&on_edit), "Watch [After edit: Sales!B2:C5]");
+    }
+
+    #[test]
+    fn active_trigger_description_formats_manual_open_and_edit_scopes() {
+        assert_eq!(active_trigger_description(TigerTrigger::Manual, "", "", Language::En), "Trigger: Manual");
+        assert_eq!(active_trigger_description(TigerTrigger::Open, "", "", Language::En), "Trigger: Workbook open");
+        assert_eq!(active_trigger_description(TigerTrigger::Edit, "", "", Language::En), "Trigger: After cell edit (any cell)");
+        assert_eq!(active_trigger_description(TigerTrigger::Edit, "Sales", "B2:C5", Language::En), "Trigger: After cell edit (Sales!B2:C5)");
     }
 
     #[test]

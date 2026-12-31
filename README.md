@@ -1,4 +1,4 @@
-<h1 align="center">Tigridcraft</h1>
+<p align="center"><img src="docs/images/brand/lockup-dark.png" alt="Tigridcraft" width="620"></p>
 
 <p align="center">
   <b>A fork of <a href="https://github.com/storytold/gridcraft">GridCraft</a> by Patrick Goodwin that replaces VBA-style macro scripting with the <a href="https://github.com/pattygcoding/Tiger-Programming-Language">Tiger programming language</a>.</b>

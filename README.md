@@ -1,3 +1,69 @@
+<h1 align="center">Tigridcraft</h1>
+
+<p align="center">
+  <b>A fork of <a href="https://github.com/storytold/gridcraft">GridCraft</a> by Patrick Goodwin that replaces VBA-style macro scripting with the <a href="https://github.com/pattygcoding/Tiger-Programming-Language">Tiger programming language</a>.</b>
+</p>
+
+<p align="center">
+  Tiger is an open-source Rust scripting language designed to be easier to read and maintain than VBA or Google Apps Script. Upstream GridCraft code, docs, and licenses stay intact below.
+</p>
+
+## Tiger scripting
+
+Tigridcraft embeds the Tiger interpreter in-process through `crates/script` (`gridcraft-script`). Scripts drive the workbook through the same command registry used by the ribbon, CLI, and MCP server.
+
+<table>
+<tr>
+<td width="33%" valign="top"><img src="docs/images/tiger-tab.png" alt="Tigridcraft showing sales.csv with the Tiger ribbon tab selected and the Run Script button" width="100%"><p align="center"><sub><b>Tiger ribbon tab.</b> Click Run Script to open the editor while viewing a workbook.</sub></p></td>
+<td width="33%" valign="top"><img src="docs/images/tiger-script-dialog.png" alt="The Tiger Script popup dialog with the sales script in the editor, Run, Close, and Clear buttons, and output showing Rows filled: 12 and Revenue total: 4237.55" width="100%"><p align="center"><sub><b>Tiger Script dialog.</b> Edit code, run with Ctrl+Enter or Cmd+Enter, and read output or errors below.</sub></p></td>
+<td width="33%" valign="top"><img src="docs/images/tiger-script-results.png" alt="The sales.csv sheet after running the script, with the Revenue column filled in currency format and a Total row showing 144 and $4,237.55" width="100%"><p align="center"><sub><b>Results.</b> Revenue cells are filled and formatted, and the Total row reads 144 and $4,237.55.</sub></p></td>
+</tr>
+</table>
+
+```tiger
+import * as gridcraft from "gridcraft";
+
+const data = gridcraft.get_range("D2:E13");
+var total = 0;
+var row = 2;
+for values in data {
+    const units = values[0];
+    const price = values[1];
+    total += units * price;
+    gridcraft.run("cell.set", {"cell": "F" + str(row), "input": str(units * price)});
+    row += 1;
+}
+print("Rows filled: " + str(row - 2));
+print("Revenue total: " + str(total));
+```
+
+### What this fork adds today
+
+- **Tiger ribbon tab**: adds a **Tiger** tab with the **Run Script** button right after **Automate**.
+- **Tiger Script dialog**: multi-line editor, **Run** button (`Ctrl+Enter` / `Cmd+Enter`), **Clear** and **Close** buttons, and an output and error pane.
+- **Embedded runtime (`crates/script`)**: exposes `gridcraft.run`, `get_cell`, `get_range`, `active_sheet`, and `sheet_names`. Each run records one undo step, rolls back all workbook edits on error, and defaults to a 1,000,000-step VM cap.
+- **CLI subcommand (`gridcraft-cli tiger`)**: runs `.tg` scripts headlessly against a workbook file or sample.
+
+```sh
+gridcraft-cli tiger summary.tg --in sales.xlsx --out sales-summary.xlsx --print A1:D5
+```
+
+See [docs/tiger-scripting.md](docs/tiger-scripting.md) for the module API, undo behavior, sandboxing notes, and CLI flags. The language lives at [pattygcoding/Tiger-Programming-Language](https://github.com/pattygcoding/Tiger-Programming-Language).
+
+### Current limits
+
+- Scripts are entered and run from the dialog. They are not saved inside workbook files yet.
+- There are no on-open or on-edit event hooks yet.
+- There is no interactive **Stop** button yet; loops stop when they hit the step limit.
+
+---
+
+<h2 align="center">Upstream GridCraft README</h2>
+
+<p align="center">
+  The rest of this README comes from upstream <a href="https://github.com/storytold/gridcraft">storytold/gridcraft</a> by the ArtCraft team. Licenses remain MIT OR Apache-2.0.
+</p>
+
 <p align="center">
   <a href="https://getartcraft.com/">
     <picture>

@@ -385,6 +385,8 @@ pub struct SheetApp {
     tab_run: Option<(u64, usize, u32, CellRef)>,
     /// Automate › Macros: relative recording, recent macros, a macro's question.
     pub macros: macro_ui::MacroUi,
+    /// Tiger › Run Script: source and last run output kept across dialog opens in this session.
+    pub tiger_script: dialogs::TigerScriptState,
     pub started: f64,
     /// Every unsaved workbook has been answered for quitting (or `app.quit` asked): the next
     /// window close goes through.

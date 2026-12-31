@@ -15,6 +15,7 @@ use crate::theme::{self, Syntax, Tokens};
 pub enum Lang {
     Python,
     Latex,
+    Tiger,
     Plain,
 }
 
@@ -68,12 +69,20 @@ const PY_BUILTINS: &[&str] = &[
     "xl",
 ];
 
+const TIGER_KEYWORDS: &[&str] = &[
+    "as", "break", "catch", "class", "const", "continue", "else", "extends", "false", "finally", "for", "from", "function", "if", "import", "in",
+    "let", "new", "null", "return", "super", "this", "throw", "true", "try", "var", "while",
+];
+
+const TIGER_BUILTINS: &[&str] = &["abs", "bool", "float", "gridcraft", "int", "len", "max", "min", "print", "range", "sorted", "str", "sum", "type"];
+
 /// The coloured spans of `text` (byte ranges on char boundaries, in order, not overlapping).
 /// Anything not covered is plain text. Never panics, whatever the input.
 pub fn highlight(text: &str, lang: Lang) -> Vec<(Range<usize>, Token)> {
     match lang {
         Lang::Python => python(text),
         Lang::Latex => latex(text),
+        Lang::Tiger => tiger(text),
         Lang::Plain => Vec::new(),
     }
 }
@@ -192,6 +201,81 @@ fn latex(text: &str) -> Vec<(Range<usize>, Token)> {
     out
 }
 
+fn tiger_string_end(chars: &[(usize, char)], i: usize, quote: char) -> usize {
+    let mut j = i + 1;
+    loop {
+        match chars.get(j) {
+            None => break,
+            Some((_, '\\')) => j += 2,
+            Some((_, '\n')) => break,
+            Some((_, d)) if *d == quote => {
+                j += 1;
+                break;
+            }
+            Some(_) => j += 1,
+        }
+    }
+    j.min(chars.len())
+}
+
+fn tiger_block_comment_end(chars: &[(usize, char)], i: usize) -> usize {
+    let mut j = i + 2;
+    while let Some(&(_, c)) = chars.get(j) {
+        if c == '*' && chars.get(j + 1).is_some_and(|(_, d)| *d == '/') {
+            return (j + 2).min(chars.len());
+        }
+        j += 1;
+    }
+    chars.len()
+}
+
+fn tiger(text: &str) -> Vec<(Range<usize>, Token)> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let end_of = |i: usize| chars.get(i).map(|(b, _)| *b).unwrap_or(text.len());
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(&(start, c)) = chars.get(i) {
+        if c == '/' && chars.get(i + 1).is_some_and(|(_, d)| *d == '/') {
+            let mut j = i + 2;
+            while chars.get(j).is_some_and(|(_, d)| *d != '\n') {
+                j += 1;
+            }
+            out.push((start..end_of(j), Token::Comment));
+            i = j;
+        } else if c == '/' && chars.get(i + 1).is_some_and(|(_, d)| *d == '*') {
+            let j = tiger_block_comment_end(&chars, i);
+            out.push((start..end_of(j), Token::Comment));
+            i = j;
+        } else if c == '"' || c == '\'' {
+            let j = tiger_string_end(&chars, i, c);
+            out.push((start..end_of(j), Token::String));
+            i = j;
+        } else if c.is_ascii_digit() || (c == '.' && chars.get(i + 1).is_some_and(|(_, d)| d.is_ascii_digit())) {
+            let mut j = i + 1;
+            while chars.get(j).is_some_and(|(_, d)| d.is_ascii_alphanumeric() || *d == '_' || *d == '.') {
+                j += 1;
+            }
+            out.push((start..end_of(j), Token::Number));
+            i = j;
+        } else if c.is_alphabetic() || c == '_' {
+            let mut j = i + 1;
+            while chars.get(j).is_some_and(|(_, d)| d.is_alphanumeric() || *d == '_') {
+                j += 1;
+            }
+            let word = text.get(start..end_of(j)).unwrap_or("");
+            if TIGER_KEYWORDS.contains(&word) {
+                out.push((start..end_of(j), Token::Keyword));
+            } else if TIGER_BUILTINS.contains(&word) {
+                out.push((start..end_of(j), Token::Builtin));
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 fn color(s: &Syntax, token: Token) -> egui::Color32 {
     match token {
         Token::Keyword => s.keyword,
@@ -290,7 +374,7 @@ pub fn newline(text: &mut String, sel: (usize, usize), lang: Lang) -> Edit {
     let ls = line_start(text, a);
     let line_before: String = text.chars().skip(ls).take(a - ls.min(a)).collect();
     let mut indent: String = line_before.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
-    if lang == Lang::Python && line_before.trim_end().ends_with(':') {
+    if (lang == Lang::Python && line_before.trim_end().ends_with(':')) || (lang == Lang::Tiger && line_before.trim_end().ends_with('{')) {
         indent.push_str(INDENT);
     }
     let insert = format!("\n{indent}");

@@ -100,6 +100,27 @@ fn latex_tokens() {
 }
 
 #[test]
+fn tiger_tokens() {
+    let s = spans("import * as gc from \"gridcraft\"; // load\nconst n = 2.5; /* block */\nprint(str(gridcraft));", Lang::Tiger);
+    assert_eq!(
+        s,
+        vec![
+            ("import", Token::Keyword),
+            ("as", Token::Keyword),
+            ("from", Token::Keyword),
+            ("\"gridcraft\"", Token::String),
+            ("// load", Token::Comment),
+            ("const", Token::Keyword),
+            ("2.5", Token::Number),
+            ("/* block */", Token::Comment),
+            ("print", Token::Builtin),
+            ("str", Token::Builtin),
+            ("gridcraft", Token::Builtin),
+        ]
+    );
+}
+
+#[test]
 fn hostile_input_never_panics_and_spans_stay_on_char_boundaries() {
     let inputs = [
         "",
@@ -108,6 +129,11 @@ fn hostile_input_never_panics_and_spans_stay_on_char_boundaries() {
         "'''",
         "\"\"\"x",
         "#",
+        "/",
+        "//",
+        "/*",
+        "/* */",
+        "/* unclosed",
         "\\",
         "%",
         "1",
@@ -123,7 +149,7 @@ fn hostile_input_never_panics_and_spans_stay_on_char_boundaries() {
         "____",
     ];
     for text in inputs {
-        for lang in [Lang::Python, Lang::Latex, Lang::Plain] {
+        for lang in [Lang::Python, Lang::Latex, Lang::Tiger, Lang::Plain] {
             let mut last = 0;
             for (r, _) in highlight(text, lang) {
                 assert!(r.start >= last && r.start <= r.end && r.end <= text.len(), "{text:?} {lang:?} {r:?}");
@@ -146,6 +172,10 @@ fn enter_keeps_indentation_and_indents_after_a_colon() {
     let e = newline(&mut s, (5, 5), Lang::Python);
     assert_eq!(s, "if x:\n    ");
     assert_eq!(e.caret, 10);
+    let mut s = "function f() {".to_string();
+    let e = newline(&mut s, (14, 14), Lang::Tiger);
+    assert_eq!(s, "function f() {\n    ");
+    assert_eq!(e.caret, 19);
     // Plain text keeps the indentation but adds none after a colon.
     let mut s = "  a:".to_string();
     newline(&mut s, (4, 4), Lang::Plain);

@@ -30,6 +30,7 @@ mod ref_edit;
 mod show;
 mod sort_dialog;
 mod spelling;
+pub mod tiger_script;
 mod zoom;
 
 use analysis::toolpak_defaults;
@@ -42,6 +43,7 @@ pub(crate) use ref_edit::SHEET_DELETED;
 pub(crate) use show::build_params;
 pub use show::show;
 pub(crate) use sort_dialog::{grid_sense, refuse_sheet_change};
+pub use tiger_script::{TigerScriptRun, TigerScriptState};
 use zoom::zoom_preset;
 
 /// A form field. `Ref` is a range reference that can also be picked by selecting on the grid
@@ -1124,6 +1126,7 @@ impl Dialog {
             "manageRules" => Dialog::custom("manageRules", "Conditional Formatting Rules Manager", json!({})),
             "newFormattingRule" => cond_format_rules::new_rule_dialog(app, &params),
             "commandSearch" => Dialog::custom("commandSearch", "Search Commands", json!({})),
+            "tigerScript" => Dialog::custom("tigerScript", "Tiger Script", json!({})),
             "agents" => Dialog::custom("agents", "Agent Control", json!({})),
             "about" => {
                 let mut d = Dialog::custom("about", "About GridCraft", json!({}));

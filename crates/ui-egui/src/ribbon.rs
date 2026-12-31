@@ -23,6 +23,7 @@ mod insert;
 mod page_layout;
 mod review;
 mod shortcuts;
+mod tiger;
 mod title_bar;
 mod view;
 
@@ -39,11 +40,12 @@ use page_layout::page_layout;
 use review::review;
 pub(crate) use shortcuts::quick_analysis;
 pub use shortcuts::shortcut;
+use tiger::tiger;
 pub use title_bar::{MAC_CONTENT_LEFT, MAC_TITLE_BAR, TITLE_LEFT_PAD, title_bar, window_frame};
 use title_bar::{TITLE_BAR_H, TITLE_CONTROL_H};
 use view::view;
 
-pub const TABS: &[&str] = &["Home", "Insert", "Draw", "Page Layout", "Formulas", "Data", "Review", "View", "Automate"];
+pub const TABS: &[&str] = &["Home", "Insert", "Draw", "Page Layout", "Formulas", "Data", "Review", "View", "Automate", "Tiger"];
 const _: () = assert!(TITLE_CONTROL_H < TITLE_BAR_H, "title-bar controls keep a margin above and below");
 
 /// Draws the ribbon tabs and the active tab's horizontally scrollable card, resetting an unavailable contextual tab to Home.
@@ -154,6 +156,7 @@ pub fn show(app: &mut SheetApp, ui: &mut Ui) {
                             "Review" => review(app, ui),
                             "View" => view(app, ui),
                             "Automate" => automate(app, ui),
+                            "Tiger" => tiger(app, ui),
                             "Table Design" => table_design(app, ui),
                             "Chart Design" => chart_design(app, ui),
                             crate::paper_view::TAB => crate::paper_view::ribbon_tab(app, ui),
@@ -315,6 +318,7 @@ mod tooltip_tests {
             include_str!("ribbon/page_layout.rs"),
             include_str!("ribbon/review.rs"),
             include_str!("ribbon/shortcuts.rs"),
+            include_str!("ribbon/tiger.rs"),
             include_str!("ribbon/title_bar.rs"),
             include_str!("ribbon/view.rs"),
         ];

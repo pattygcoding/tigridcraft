@@ -54,6 +54,16 @@ Every run mirrors the macro engine's transaction model (`Session::group_begin`, 
 - **Tiger standard library**: `gridcraft-script` adds no host filesystem or network functions beyond Tiger's default embedding standard library (`tiger_evaluator::Embedder`). Because `Embedder` runs in-process on the host thread, Tiger's own `open` file built-ins and native `api` module keep Tiger's default behavior unless a caller isolates the process.
 - **Tier 2 OS confinement (`crates/sandbox`)**: `crates/sandbox` confines untrusted helper processes using Landlock and seccomp on Linux and `sandbox-exec` on macOS (see [sandbox.md](sandbox.md)). In-process `gridcraft-script` runs directly inside the host process (Tier 1 limits: VM step budget, cancel flag, output cap, undo rollback, and `ScriptSandbox` for engine commands). Untrusted workbook scripts that require OS-level filesystem, process, and network isolation should be executed in a confined helper process launched through `gridcraft-sandbox`.
 
+## Desktop dialog
+
+The desktop UI exposes Tiger scripting on the **Tiger** ribbon tab, placed right after **Automate** (`File / Home / ... / Automate / Tiger`).
+
+- Clicking **Run Script** opens the **Tiger Script** popup dialog (`tigerScript`).
+- The dialog provides a multi-line Tiger code editor pre-populated with a starter script that imports `"gridcraft"`, writes `A1` and `A2`, and prints a summary. Script source stays in UI session state while the app is open so closing and reopening the dialog preserves edits; workbook file formats and macros are unchanged.
+- Clicking **Run** (or pressing `Ctrl+Enter` / `Cmd+Enter`) executes the editor source synchronously against the active workbook through `gridcraft_script::run_script` as `tiger-script.tg` with the default `1,000,000`-step VM limit (`DEFAULT_MAX_STEPS`) and records all workbook mutations as one undoable step (`Run Tiger Script`).
+- Captured `print` output, any return value, and whether the workbook changed appear in the output pane below the editor. On error, all edits roll back atomically and the failure kind, source location, message, and any output captured before the error are shown in the dialog. Protected sheets, read-only opens, and missing active workbooks are reported inline.
+- There is no interactive **Stop** button yet; runaway loops terminate automatically when the step limit is reached.
+
 ## CLI usage
 
 Run a `.tg` script headlessly with `gridcraft-cli tiger`:

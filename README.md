@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/images/brand/lockup-dark.png" alt="Tigridcraft" width="620"></p>
+<p align="center"><img src="docs/images/brand/lockup-dark.png" alt="TigridCraft" width="620"></p>
 
 <p align="center">
   <b>A fork of <a href="https://github.com/storytold/gridcraft">GridCraft</a> by Patrick Goodwin that replaces VBA-style macro scripting with the <a href="https://github.com/pattygcoding/Tiger-Programming-Language">Tiger programming language</a>.</b>
@@ -10,11 +10,11 @@
 
 ## Tiger scripting
 
-Tigridcraft embeds the Tiger interpreter in-process through `crates/script` (`gridcraft-script`). Scripts drive the workbook through the same command registry used by the ribbon, CLI, and MCP server.
+TigridCraft embeds the Tiger interpreter in-process through `crates/script` (`gridcraft-script`). Scripts drive the workbook through the same command registry used by the ribbon, CLI, and MCP server.
 
 <table>
 <tr>
-<td width="33%" valign="top"><img src="docs/images/tiger-tab.png" alt="Tigridcraft showing sales.csv with the Tiger ribbon tab selected and the Run Script button" width="100%"><p align="center"><sub><b>Tiger ribbon tab.</b> Click Run Script to open the editor while viewing a workbook.</sub></p></td>
+<td width="33%" valign="top"><img src="docs/images/tiger-tab.png" alt="TigridCraft showing sales.csv with the Tiger ribbon tab selected and the Run Script button" width="100%"><p align="center"><sub><b>Tiger ribbon tab.</b> Click Run Script to open the editor while viewing a workbook.</sub></p></td>
 <td width="33%" valign="top"><img src="docs/images/tiger-script-dialog.png" alt="The Tiger Script popup dialog with the sales script in the editor, Run, Close, and Clear buttons, and output showing Rows filled: 12 and Revenue total: 4237.55" width="100%"><p align="center"><sub><b>Tiger Script dialog.</b> Edit code, run with Ctrl+Enter or Cmd+Enter, and read output or errors below.</sub></p></td>
 <td width="33%" valign="top"><img src="docs/images/tiger-script-results.png" alt="The sales.csv sheet after running the script, with the Revenue column filled in currency format and a Total row showing 144 and $4,237.55" width="100%"><p align="center"><sub><b>Results.</b> Revenue cells are filled and formatted, and the Total row reads 144 and $4,237.55.</sub></p></td>
 </tr>

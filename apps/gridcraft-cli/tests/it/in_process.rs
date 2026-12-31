@@ -245,3 +245,77 @@ fn tiger_reports_syntax_and_step_limit_errors_without_writing_output() {
     assert!(err.starts_with("error:") && err.contains("step limit"), "{err}");
     assert!(!std::path::Path::new(&out_book).exists());
 }
+
+#[test]
+fn tiger_saves_lists_runs_and_deletes_stored_scripts_in_workbook() {
+    let dir = Dir::new("tiger-stored");
+    let script = dir.file("summarize.tg");
+    let book = dir.file("with-scripts.xlsx");
+    let out_book = dir.file("ran-result.xlsx");
+    std::fs::write(
+        &script,
+        r#"
+import * as gc from "gridcraft";
+
+function scale(factor) {
+    const base = gc.get_cell("A1");
+    const next = base * factor;
+    gc.run("cell.set", {"cell": "B1", "input": str(next)});
+    print("scaled=" + str(next));
+    return {"scaled": next};
+}
+"#,
+    )
+    .unwrap();
+
+    // Seed a workbook with A1 = 12.
+    let (code, _, err) = run(&["run", "--quiet", "--cmd", r#"cell.set={"cell":"A1","input":"12"}"#, "--out", &book]);
+    assert_eq!(code, 0, "{err}");
+
+    // Save the script into the workbook.
+    let (code, out, err) = run(&["tiger", &script, "--in", &book, "--save-script", "Scale", "--out", &book, "--overwrite"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "Scale");
+    assert!(err.contains("saved script 'Scale'"), "{err}");
+
+    // Saving again without --replace fails.
+    let (code, _, err) = run(&["tiger", &script, "--in", &book, "--save-script", "Scale", "--out", &book, "--overwrite"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("already exists"), "{err}");
+
+    // Saving with --replace succeeds.
+    let (code, _, err) = run(&["tiger", &script, "--in", &book, "--save-script", "Scale", "--replace", "--out", &book, "--overwrite"]);
+    assert_eq!(code, 0, "{err}");
+
+    // List scripts in plain text and JSON.
+    let (code, out, err) = run(&["tiger", "--in", &book, "--list-scripts"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "Scale");
+
+    let (code, out, err) = run(&["tiger", "--in", &book, "--list-scripts", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let listed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON list");
+    assert_eq!(listed[0]["name"], serde_json::json!("Scale"));
+    assert_eq!(listed[0]["v"], serde_json::json!(1));
+
+    // Run stored script by name with entry + arg.
+    let (code, out, err) = run(&["tiger", "--in", &book, "--script", "Scale", "--entry", "scale", "--arg", "3", "--out", &out_book]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "scaled=36\n{\"scaled\":36}\n");
+    let (code, cat_out, _) = run(&["cat", &out_book, "--range", "A1:B1", "--csv"]);
+    assert_eq!((code, cat_out.trim()), (0, "12,36"));
+
+    // Missing stored script exits 1 cleanly.
+    let (code, _, err) = run(&["tiger", "--in", &book, "--script", "Missing"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("Missing"), "{err}");
+
+    // Delete stored script and verify list is empty.
+    let (code, out, err) = run(&["tiger", "--in", &book, "--delete-script", "Scale", "--out", &book, "--overwrite"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "Scale");
+
+    let (code, out, err) = run(&["tiger", "--in", &book, "--list-scripts"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "");
+}

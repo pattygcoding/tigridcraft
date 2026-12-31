@@ -88,6 +88,12 @@ fn conflicting_flags_are_refused_before_anything_starts() {
     usage_error(&["tiger", "a.tg", "--arg", "1"], "--entry");
     usage_error(&["tiger", "a.tg", "--csv"], "--print");
     usage_error(&["tiger", "a.tg", "--overwrite"], "--out");
+    usage_error(&["tiger", "a.tg", "--script", "Totals"], "--script");
+    usage_error(&["tiger", "a.tg", "--list-scripts"], "--list-scripts");
+    usage_error(&["tiger", "--script", "Totals", "--list-scripts"], "--list-scripts");
+    usage_error(&["tiger", "--json", "a.tg"], "--list-scripts");
+    usage_error(&["tiger", "--replace", "a.tg"], "--save-script");
+    usage_error(&["tiger", "--save-script", "Totals"], "SCRIPT");
 }
 
 #[test]

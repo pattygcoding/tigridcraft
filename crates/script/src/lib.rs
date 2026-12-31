@@ -21,6 +21,7 @@
 
 mod bridge;
 mod convert;
+mod storage;
 
 use std::cell::RefCell;
 use std::fmt;
@@ -35,6 +36,11 @@ use tiger_evaluator::{Embedder, ScriptError as TigerScriptError};
 
 pub use bridge::MAX_OUTPUT_BYTES;
 pub use convert::{MAX_VALUE_DEPTH, json_to_tiger, tiger_to_json};
+pub use storage::{
+    MAX_TIGER_SCRIPT_CHARS, MAX_TIGER_SCRIPT_NAME, MAX_TIGER_SCRIPTS, StoredTigerScript, StoredTigerScriptSummary, TIGER_SCRIPT_VERSION,
+    check_script_name, check_script_source, delete_stored_script, list_stored_scripts, load_stored_script, run_stored_script, save_stored_script,
+    stored_script_filename,
+};
 pub use tiger_evaluator::{Keyword, Keywords, Value as TigerValue, keywords};
 
 use bridge::{OutputBuffer, SessionGuard, SessionSlot, register_gridcraft_module};
@@ -137,7 +143,7 @@ impl ScriptFailure {
         Self { message: error.message, kind: error.kind, origin: error.origin, value, output }
     }
 
-    fn host(message: impl Into<String>, output: String) -> Self {
+    pub(crate) fn host(message: impl Into<String>, output: String) -> Self {
         Self { message: message.into(), kind: "host error".to_string(), origin: String::new(), value: None, output }
     }
 

@@ -358,18 +358,64 @@ fn tiger(a: &TigerArgs, io: &mut Io) -> Result<(), CliError> {
     if let (Some(input), Some(out)) = (&a.input, &a.out) {
         refuse_replace(input, out, a.overwrite)?;
     }
-    let source = std::fs::read_to_string(&a.script).map_err(|source| CliError::File { path: a.script.clone(), source })?;
-    let filename = a.script.display().to_string();
     let mut s = match (&a.input, &a.sample) {
         (Some(p), _) => open(io, p, a.region)?,
         (None, Some(name)) => sample(io, name, a.region)?,
         (None, None) => blank(a.region),
     };
+    if a.list_scripts {
+        let scripts = gridcraft_script::list_stored_scripts(&mut s).map_err(CliError::engine)?;
+        if a.json {
+            outln!(io, "{}", pretty(&json!(scripts)));
+            return Ok(());
+        }
+        for item in &scripts {
+            outln!(io, "{}", item.name);
+        }
+        errln!(io, "{} script{}", scripts.len(), if scripts.len() == 1 { "" } else { "s" });
+        return Ok(());
+    }
+    if let Some(save_name) = &a.save_script {
+        let path = a.script.as_ref().ok_or_else(|| CliError::engine("missing script file for `--save-script`"))?;
+        let source = std::fs::read_to_string(path).map_err(|source| CliError::File { path: path.clone(), source })?;
+        let saved = gridcraft_script::save_stored_script(&mut s, save_name, &source, a.replace).map_err(CliError::engine)?;
+        if !a.quiet {
+            outln!(io, "{}", saved.name);
+        }
+        errln!(io, "saved script '{}' ({} lines, {} bytes)", saved.name, saved.lines, saved.bytes);
+        if let Some(out) = &a.out {
+            let out = unicode(out)?;
+            let r = exec(io, &mut s, "file.save", json!({"path": out}))?;
+            errln!(io, "wrote {out} ({} bytes)", r["bytes"]);
+        }
+        return Ok(());
+    }
+    if let Some(delete_name) = &a.delete_script {
+        let deleted = gridcraft_script::delete_stored_script(&mut s, delete_name).map_err(CliError::engine)?;
+        if !a.quiet {
+            outln!(io, "{deleted}");
+        }
+        errln!(io, "deleted script '{deleted}'");
+        if let Some(out) = &a.out {
+            let out = unicode(out)?;
+            let r = exec(io, &mut s, "file.save", json!({"path": out}))?;
+            errln!(io, "wrote {out} ({} bytes)", r["bytes"]);
+        }
+        return Ok(());
+    }
     let mut options = gridcraft_script::ScriptOptions::default().with_max_steps(a.max_steps);
     if let Some(entry) = &a.entry {
         options = options.with_entry(entry.clone()).with_args(a.args.clone());
     }
-    let outcome = match gridcraft_script::run_script(&mut s, &source, &filename, &options) {
+    let run_result = if let Some(stored_name) = &a.stored_script {
+        gridcraft_script::run_stored_script(&mut s, stored_name, &options)
+    } else {
+        let path = a.script.as_ref().ok_or_else(|| CliError::engine("missing script file or `--script <NAME>`"))?;
+        let source = std::fs::read_to_string(path).map_err(|source| CliError::File { path: path.clone(), source })?;
+        let filename = path.display().to_string();
+        gridcraft_script::run_script(&mut s, &source, &filename, &options)
+    };
+    let outcome = match run_result {
         Ok(outcome) => outcome,
         Err(failure) => {
             if !failure.output.is_empty() {

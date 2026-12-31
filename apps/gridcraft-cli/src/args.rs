@@ -258,6 +258,24 @@ pub(crate) struct TigerArgs {
     /// Start from a sample workbook
     #[arg(long, value_name = "NAME")]
     pub(crate) sample: Option<String>,
+    /// List Tiger scripts stored inside the workbook
+    #[arg(long = "list-scripts", conflicts_with_all = ["script", "stored_script", "save_script", "delete_script", "entry", "out", "print"])]
+    pub(crate) list_scripts: bool,
+    /// JSON alone on stdout (with `--list-scripts`)
+    #[arg(long, requires = "list_scripts")]
+    pub(crate) json: bool,
+    /// Run a Tiger script stored inside the workbook by name
+    #[arg(long = "script", value_name = "NAME", conflicts_with_all = ["script", "save_script", "delete_script"])]
+    pub(crate) stored_script: Option<String>,
+    /// Save the `.tg` script file into the workbook under this name (without running it)
+    #[arg(long = "save-script", value_name = "NAME", requires = "script", conflicts_with_all = ["entry", "delete_script"])]
+    pub(crate) save_script: Option<String>,
+    /// Allow `--save-script` to replace an existing script with the same name
+    #[arg(long, requires = "save_script")]
+    pub(crate) replace: bool,
+    /// Delete a Tiger script stored inside the workbook by name
+    #[arg(long = "delete-script", value_name = "NAME", conflicts_with_all = ["script", "entry", "print"])]
+    pub(crate) delete_script: Option<String>,
     /// Tiger entry function to invoke after top-level execution
     #[arg(long, value_name = "FUNC")]
     pub(crate) entry: Option<String>,
@@ -288,9 +306,9 @@ pub(crate) struct TigerArgs {
     /// Don't print the entry function's JSON return value
     #[arg(long)]
     pub(crate) quiet: bool,
-    /// The Tiger script file (.tg) to run
+    /// The Tiger script file (.tg) to run (or save with `--save-script`)
     #[arg(value_name = "SCRIPT")]
-    pub(crate) script: PathBuf,
+    pub(crate) script: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -419,6 +437,23 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Cli, clap::Error> {
     let mut cli = Cli::from_arg_matches(&matches)?;
     if let (Command::Run(run), Some(("run", sub))) = (&mut cli.command, matches.subcommand()) {
         run.check(sub);
+    }
+    if let Command::Tiger(tiger) = &cli.command
+        && tiger.script.is_none()
+        && tiger.stored_script.is_none()
+        && !tiger.list_scripts
+        && tiger.delete_script.is_none()
+    {
+        return Err(Cli::command().error(
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "tiger requires a SCRIPT file, --script <NAME>, --list-scripts, or --delete-script <NAME>",
+        ));
+    }
+    if let Command::Tiger(tiger) = &cli.command
+        && tiger.json
+        && !tiger.list_scripts
+    {
+        return Err(Cli::command().error(clap::error::ErrorKind::MissingRequiredArgument, "--json alone on stdout needs `--list-scripts`"));
     }
     if let Command::Mcp(mcp) = &cli.command
         && mcp.is_headless()

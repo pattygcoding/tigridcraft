@@ -40,20 +40,23 @@ print("Revenue total: " + str(total));
 ### What this fork adds today
 
 - **Tiger ribbon tab**: adds a **Tiger** tab with the **Run Script** button right after **Automate**.
-- **Tiger Script dialog**: multi-line editor, **Run** button (`Ctrl+Enter` / `Cmd+Enter`), **Clear** and **Close** buttons, and an output and error pane.
-- **Embedded runtime (`crates/script`)**: exposes `gridcraft.run`, `get_cell`, `get_range`, `active_sheet`, and `sheet_names`. Each run records one undo step, rolls back all workbook edits on error, and defaults to a 1,000,000-step VM cap.
-- **CLI subcommand (`gridcraft-cli tiger`)**: runs `.tg` scripts headlessly against a workbook file or sample.
+- **Tiger Script dialog**: saved-script manager (picker, script name field, **Save** with overwrite confirmation, **Delete** with one-click **Undo**), multi-line editor, **Run** button (`Ctrl+Enter` / `Cmd+Enter`), **Clear** and **Close** buttons, status line, and an output and error pane.
+- **Workbook script persistence**: stores Tiger scripts inside `.xlsx`, `.xlsm`, and GridCraft JSON workbooks via hidden workbook-scope defined names (`_gc_tiger_<n>_<k>`, versioned JSON), with undoable `tiger.saveScript` / `tiger.deleteScript` and query `tiger.listScripts` / `tiger.getScript` engine commands.
+- **Embedded runtime (`crates/script`)**: exposes `gridcraft.run`, `get_cell`, `get_range`, `active_sheet`, and `sheet_names`, plus helpers to list, load, save, delete, and run workbook-stored scripts. Each run records one undo step, rolls back all workbook edits on error, and defaults to a 1,000,000-step VM cap.
+- **CLI subcommand (`gridcraft-cli tiger`)**: runs `.tg` files or workbook-stored scripts (`--script <name>`), and lists, saves, or deletes stored scripts (`--list-scripts`, `--save-script`, `--delete-script`).
 
 ```sh
 gridcraft-cli tiger summary.tg --in sales.xlsx --out sales-summary.xlsx --print A1:D5
+gridcraft-cli tiger summary.tg --in sales.xlsx --save-script Summary --out sales.xlsx --overwrite
+gridcraft-cli tiger --in sales.xlsx --script Summary --out sales-summary.xlsx
 ```
 
-See [docs/tiger-scripting.md](docs/tiger-scripting.md) for the module API, undo behavior, sandboxing notes, and CLI flags. The language lives at [pattygcoding/Tiger-Programming-Language](https://github.com/pattygcoding/Tiger-Programming-Language).
+See [docs/tiger-scripting.md](docs/tiger-scripting.md) for the module API, workbook storage format, undo behavior, sandboxing notes, and CLI flags. The language lives at [pattygcoding/Tiger-Programming-Language](https://github.com/pattygcoding/Tiger-Programming-Language).
 
 ### Current limits
 
-- Scripts are entered and run from the dialog. They are not saved inside workbook files yet.
-- There are no on-open or on-edit event hooks yet.
+- Stored scripts persist in `.xlsx`, `.xlsm`, and GridCraft JSON workbooks (up to 100 scripts per workbook, 256 KiB source each); flat exports such as CSV, TSV, and HTML do not carry stored scripts.
+- There are no on-open or on-edit event hooks yet; scripts only run when invoked explicitly.
 - There is no interactive **Stop** button yet; loops stop when they hit the step limit.
 
 ---

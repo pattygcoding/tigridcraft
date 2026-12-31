@@ -6,8 +6,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gridcraft_engine::Session;
-use gridcraft_script::{ScriptOptions, TigerRuntime, run_script};
+use gridcraft_engine::{Session, io};
+use gridcraft_script::{
+    MAX_TIGER_SCRIPT_CHARS, MAX_TIGER_SCRIPTS, ScriptOptions, TIGER_SCRIPT_VERSION, TigerRuntime, delete_stored_script, list_stored_scripts,
+    load_stored_script, run_script, run_stored_script, save_stored_script,
+};
 use serde_json::json;
 
 fn blank_session() -> Session {
@@ -268,4 +271,79 @@ gc.run("automate.stopAction");
     let failure = run_script(&mut session, script, "stop_action.tg", &ScriptOptions::default()).expect_err("stopAction blocked");
     assert_eq!(failure.kind, "runtime error");
     assert!(failure.message.contains("cannot run inside a Tiger script"), "{failure}");
+}
+
+#[test]
+fn stored_scripts_round_trip_through_xlsx_and_xlsm_and_run_by_name() {
+    let mut session = blank_session();
+    let script = r#"
+import * as gc from "gridcraft";
+
+function apply_tax(rate) {
+    const amount = gc.get_cell("A1");
+    const total = amount * (1 + rate);
+    gc.run("cell.set", {"cell": "B1", "input": str(total)});
+    print("total=" + str(total));
+    return {"total": total};
+}
+"#;
+
+    let saved = save_stored_script(&mut session, "Apply Tax", script, false).expect("save script");
+    assert_eq!(saved.name, "Apply Tax");
+    assert_eq!(saved.v, TIGER_SCRIPT_VERSION);
+    assert!(saved.lines > 0);
+    assert!(saved.bytes == script.len());
+
+    // Saving again without replace fails.
+    assert!(save_stored_script(&mut session, "apply tax", "print(1);", false).is_err());
+
+    // Round-trip through .xlsx and .xlsm.
+    session.execute_headless("cell.set", json!({"cell": "A1", "input": "100"})).expect("seed A1");
+    for ext in ["book.xlsx", "book.xlsm"] {
+        let bytes = io::save_bytes(&session.doc().unwrap().wb, ext).expect("save bytes");
+        let (reopened, warnings) = io::open_bytes(ext, &bytes).expect("open bytes");
+        assert!(warnings.is_empty(), "{ext}: {warnings:?}");
+
+        let mut reopened_session = Session::new();
+        reopened_session.add_document(gridcraft_engine::DocState::from_saved(reopened, None, ext.to_string(), gridcraft_engine::Trust::FromFile));
+
+        let listed = list_stored_scripts(&mut reopened_session).expect("list stored scripts");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Apply Tax");
+
+        let loaded = load_stored_script(&mut reopened_session, "apply tax").expect("load script");
+        assert_eq!(loaded.source, script);
+
+        let opts = ScriptOptions::default().with_entry("apply_tax").with_args(vec![json!(0.25)]);
+        let outcome = run_stored_script(&mut reopened_session, "Apply Tax", &opts).expect("run stored script");
+        assert!(outcome.changed);
+        assert_eq!(outcome.output, "total=125\n");
+        assert_eq!(outcome.return_value.as_ref().and_then(|v| v["total"].as_f64()), Some(125.0));
+        let cell = reopened_session.execute_headless("cell.get", json!({"cell": "B1"})).unwrap();
+        assert_eq!(cell["value"].as_f64(), Some(125.0));
+    }
+
+    // Delete and undo restore.
+    let deleted = delete_stored_script(&mut session, "Apply Tax").expect("delete stored script");
+    assert_eq!(deleted, "Apply Tax");
+    assert!(list_stored_scripts(&mut session).expect("list empty").is_empty());
+
+    session.execute_headless("edit.undo", json!({})).expect("undo delete");
+    assert_eq!(list_stored_scripts(&mut session).expect("restored").len(), 1);
+}
+
+#[test]
+fn stored_script_helpers_enforce_limits_and_report_missing_scripts() {
+    let mut session = blank_session();
+    let missing = run_stored_script(&mut session, "NoSuchScript", &ScriptOptions::default()).expect_err("missing script");
+    assert_eq!(missing.kind, "host error");
+    assert!(missing.message.contains("NoSuchScript"), "{missing}");
+
+    let huge = "a".repeat(MAX_TIGER_SCRIPT_CHARS + 1);
+    assert!(save_stored_script(&mut session, "Huge", &huge, false).is_err());
+    for i in 0..MAX_TIGER_SCRIPTS {
+        save_stored_script(&mut session, &format!("S{i}"), "print(1);", false).expect("fill to limit");
+    }
+    let over = save_stored_script(&mut session, "Overflow", "print(1);", false);
+    assert!(over.is_err(), "script count limit");
 }

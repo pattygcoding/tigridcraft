@@ -2,9 +2,10 @@
 
 use egui::{Key, vec2};
 use egui_kittest::kittest::Queryable as _;
-use gridcraft_engine::Session;
+use gridcraft_engine::{Session, Trust, io};
+use gridcraft_script::{list_stored_scripts, load_stored_script, save_stored_script};
 use gridcraft_ui_egui::SheetApp;
-use gridcraft_ui_egui::dialogs::tiger_script::UNDO_LABEL;
+use gridcraft_ui_egui::dialogs::tiger_script::{DEFAULT_SOURCE, UNDO_LABEL, load_script_into_editor};
 use gridcraft_ui_egui::ribbon::{RibbonOverflow, TABS};
 use serde_json::json;
 
@@ -146,4 +147,102 @@ fn protected_sheet_reports_notice_and_rolls_back_blocked_edits() {
 
     assert_eq!(cell_value(&mut h, "A1"), json!(null), "blocked write leaves cell unchanged");
     assert!(h.query_by_label_contains("Failed — changes rolled back").is_some(), "protection failure is surfaced");
+}
+
+#[test]
+fn dialog_saves_loads_overwrites_deletes_and_undoes_scripts_across_xlsx_round_trip() {
+    let mut h = app_at(1200.0, crate::support::blank_session(), "Tiger");
+    h.get_by_label("Run Script").click();
+    h.run_steps(4);
+    h.check_accessibility();
+
+    // Blank workbook with no stored scripts starts with the starter script.
+    assert_eq!(h.state().tiger_script.source, DEFAULT_SOURCE);
+
+    // Save first script through the dialog.
+    let alpha_src = "import * as gc from \"gridcraft\";\ngc.run(\"cell.set\", {\"cell\": \"A1\", \"input\": \"alpha\"});\n";
+    h.state_mut().tiger_script.script_name = "Alpha".into();
+    h.state_mut().tiger_script.source = alpha_src.into();
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+
+    assert!(h.query_by_label_contains("Saved script “Alpha”").is_some(), "save status shown");
+    assert_eq!(h.state().tiger_script.selected_script.as_deref(), Some("Alpha"));
+
+    // Save a second script under a new name.
+    let beta_src = "print(\"beta\");\n";
+    h.state_mut().tiger_script.selected_script = None;
+    h.state_mut().tiger_script.script_name = "Beta".into();
+    h.state_mut().tiger_script.source = beta_src.into();
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+
+    assert!(h.query_by_label_contains("Saved script “Beta”").is_some(), "second save status shown");
+
+    // Trying to save over Alpha while Beta is selected triggers inline overwrite confirmation.
+    let updated_alpha = "print(\"alpha v2\");\n";
+    h.state_mut().tiger_script.script_name = "Alpha".into();
+    h.state_mut().tiger_script.source = updated_alpha.into();
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+
+    assert!(h.query_by_label_contains("already exists. Replace it?").is_some(), "overwrite confirm shown");
+    h.get_by_label("Replace").click();
+    h.run_steps(4);
+
+    assert!(h.query_by_label_contains("Saved script “Alpha”").is_some(), "replace succeeded");
+    assert_eq!(load_stored_script(&mut h.state_mut().session, "Alpha").unwrap().source, updated_alpha);
+
+    // Load Beta back into the editor and verify source switches.
+    load_script_into_editor(h.state_mut(), "Beta");
+    h.run_steps(3);
+    assert_eq!(h.state().tiger_script.source, beta_src);
+    assert!(h.query_by_label_contains("Loaded script “Beta”").is_some(), "load status shown");
+
+    // Delete Beta and restore it via the inline Undo action.
+    h.get_by_label("Delete").click();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("Deleted script “Beta”").is_some(), "delete status shown");
+    assert_eq!(list_stored_scripts(&mut h.state_mut().session).unwrap().len(), 1);
+
+    h.get_by_label("Restore deleted").click();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("Restored script “Beta”").is_some(), "undo restore status shown");
+    assert_eq!(list_stored_scripts(&mut h.state_mut().session).unwrap().len(), 2);
+
+    // Dark theme accessibility check with manager row & status visible.
+    h.state_mut().ui.dark = true;
+    h.run_steps(3);
+    h.check_accessibility();
+
+    // Save workbook to .xlsx, reopen in a fresh app, and verify the dialog loads the stored script instead of starter.
+    let bytes = io::save_bytes(&h.state().session.doc().unwrap().wb, "scripts.xlsx").expect("save xlsx");
+    let (reopened_wb, warnings) = io::open_bytes("scripts.xlsx", &bytes).expect("open xlsx");
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let mut reopened_session = Session::new();
+    reopened_session.add_document(gridcraft_engine::DocState::from_saved(reopened_wb, None, "scripts.xlsx".into(), Trust::FromFile));
+    let mut h2 = app_at(1200.0, reopened_session, "Tiger");
+    h2.get_by_label("Run Script").click();
+    h2.run_steps(4);
+
+    assert_eq!(h2.state().tiger_script.selected_script.as_deref(), Some("Alpha"));
+    assert_eq!(h2.state().tiger_script.source, updated_alpha, "reopened workbook loads stored script, not starter");
+    assert_ne!(h2.state().tiger_script.source, DEFAULT_SOURCE);
+    h2.check_accessibility();
+}
+
+#[test]
+fn starter_script_is_not_shown_when_workbook_already_has_stored_scripts() {
+    let mut session = crate::support::blank_session();
+    save_stored_script(&mut session, "Existing", "print(\"from file\");\n", false).expect("seed script");
+    let mut h = app_at(1200.0, session, "Tiger");
+    h.get_by_label("Run Script").click();
+    h.run_steps(4);
+
+    assert_eq!(h.state().tiger_script.selected_script.as_deref(), Some("Existing"));
+    assert_eq!(h.state().tiger_script.source, "print(\"from file\");\n");
 }

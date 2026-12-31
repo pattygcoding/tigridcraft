@@ -30,6 +30,7 @@ const DENIED_PREFIXES: &[(&str, &str)] = &[
     ("window.", "macros don't switch windows"),
     ("automate.", "macros don't record or run scripts or other macros"),
     ("macro.", "macros don't record or run other macros"),
+    ("tiger.", "macros don't manage stored Tiger scripts"),
 ];
 
 /// Single commands that never run in a macro.
@@ -110,6 +111,8 @@ mod tests {
             "automate.recordActions",
             "macro.run",
             "macro.record",
+            "tiger.saveScript",
+            "tiger.deleteScript",
             "edit.undo",
             "edit.redo",
             "view.newWindow",

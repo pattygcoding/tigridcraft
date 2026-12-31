@@ -54,22 +54,44 @@ Every run mirrors the macro engine's transaction model (`Session::group_begin`, 
 - **Tiger standard library**: `gridcraft-script` adds no host filesystem or network functions beyond Tiger's default embedding standard library (`tiger_evaluator::Embedder`). Because `Embedder` runs in-process on the host thread, Tiger's own `open` file built-ins and native `api` module keep Tiger's default behavior unless a caller isolates the process.
 - **Tier 2 OS confinement (`crates/sandbox`)**: `crates/sandbox` confines untrusted helper processes using Landlock and seccomp on Linux and `sandbox-exec` on macOS (see [sandbox.md](sandbox.md)). In-process `gridcraft-script` runs directly inside the host process (Tier 1 limits: VM step budget, cancel flag, output cap, undo rollback, and `ScriptSandbox` for engine commands). Untrusted workbook scripts that require OS-level filesystem, process, and network isolation should be executed in a confined helper process launched through `gridcraft-sandbox`.
 
+## Stored workbook scripts
+
+Tiger scripts persist inside the workbook itself through GridCraft's hidden workbook-scope defined-name storage (`crates/engine/src/cmd/stash.rs`), reusing the same chunked string-literal mechanism as GridCraft macros (`_gc_tiger_<n>_<k>`).
+
+- **Format**: each script is stored as versioned JSON (`{"v": 1, "name": "...", "source": "..."}`), split into Excel-safe 255-character string literals and 8,192-character defined-name formulas with `hidden="1"`.
+- **Compatibility**: stored scripts survive `.xlsx`, `.xlsm`, `.xltx`, `.xltm`, and GridCraft JSON save/reopen round trips, stay invisible in Name Manager, and remain intact when a workbook passes through applications that preserve unknown hidden defined names. VBA projects in `.xlsm` files are left untouched and are never executed; Tiger scripts never execute automatically on open.
+- **Limits**: up to `100` Tiger scripts per workbook (`MAX_TIGER_SCRIPTS`), names up to `255` characters with no control characters or path separators (`/` or `\`), and source up to `262,144` characters (`MAX_TIGER_SCRIPT_CHARS`, 256 KiB). Scripts written with a newer format version (`v > 1`) are kept unread with their names reserved so older builds never overwrite them.
+- **Engine commands**:
+  - `tiger.listScripts {}` → `[{name, v, bytes, lines}]`
+  - `tiger.getScript {name}` → `{v, name, source}`
+  - `tiger.saveScript {name, source, replace?}` → `{name, v, bytes, lines, replaced}` (undoable; refuses overwriting an existing name unless `replace: true`)
+  - `tiger.deleteScript {name}` → `{name, deleted}` (undoable)
+- **Rust helpers (`gridcraft-script`)**: `list_stored_scripts`, `load_stored_script`, `save_stored_script`, `delete_stored_script`, and `run_stored_script` wrap the command registry with typed structs while keeping `run_script` and `TigerRuntime` unchanged.
+
 ## Desktop dialog
 
 The desktop UI exposes Tiger scripting on the **Tiger** ribbon tab, placed right after **Automate** (`File / Home / ... / Automate / Tiger`).
 
 - Clicking **Run Script** opens the **Tiger Script** popup dialog (`tigerScript`).
-- The dialog provides a multi-line Tiger code editor pre-populated with a starter script that imports `"gridcraft"`, writes `A1` and `A2`, and prints a summary. Script source stays in UI session state while the app is open so closing and reopening the dialog preserves edits; workbook file formats and macros are unchanged.
-- Clicking **Run** (or pressing `Ctrl+Enter` / `Cmd+Enter`) executes the editor source synchronously against the active workbook through `gridcraft_script::run_script` as `tiger-script.tg` with the default `1,000,000`-step VM limit (`DEFAULT_MAX_STEPS`) and records all workbook mutations as one undoable step (`Run Tiger Script`).
-- Captured `print` output, any return value, and whether the workbook changed appear in the output pane below the editor. On error, all edits roll back atomically and the failure kind, source location, message, and any output captured before the error are shown in the dialog. Protected sheets, read-only opens, and missing active workbooks are reported inline.
+- A compact script manager row at the top of the dialog provides a **Saved** script picker, a **Name** field, **Save**, and **Delete**:
+  - Selecting a saved script loads its source into the editor.
+  - Saving under a new name or updating the currently loaded script writes directly into the active workbook; targeting a different existing script prompts for inline overwrite confirmation before replacing it.
+  - Deleting a saved script removes it immediately and offers a one-click **Undo** action alongside a status line and toast to restore it.
+  - When a workbook has no stored scripts and the dialog opens empty, the editor is pre-filled with a starter script that imports `"gridcraft"`, writes `A1` and `A2`, and prints a summary. When a workbook already contains stored scripts, the first stored script loads automatically instead of the starter script.
+- Clicking **Run** (or pressing `Ctrl+Enter` / `Cmd+Enter`) executes the editor source synchronously against the active workbook through `gridcraft_script::run_script` with the default `1,000,000`-step VM limit (`DEFAULT_MAX_STEPS`) and records all workbook mutations as one undoable step (`Run Tiger Script`).
+- Captured `print` output, any return value, and whether the workbook changed appear in the output pane below the editor, and a status line reports completed runs and script saves/deletes. On error, all edits roll back atomically and the failure kind, source location, message, and any output captured before the error are shown in the dialog. Protected sheets, read-only opens, and missing active workbooks are reported inline.
 - There is no interactive **Stop** button yet; runaway loops terminate automatically when the step limit is reached.
 
 ## CLI usage
 
-Run a `.tg` script headlessly with `gridcraft-cli tiger`:
+Run a `.tg` script file or manage scripts stored inside a workbook headlessly with `gridcraft-cli tiger`:
 
 ```sh
 gridcraft-cli tiger summary.tg --in sales.xlsx --out sales-summary.xlsx --print A1:D5
+gridcraft-cli tiger summary.tg --in sales.xlsx --save-script Summary --out sales.xlsx --overwrite
+gridcraft-cli tiger --in sales.xlsx --list-scripts
+gridcraft-cli tiger --in sales.xlsx --script Summary --entry summarize --arg 0.08 --out sales-summary.xlsx
+gridcraft-cli tiger --in sales.xlsx --delete-script Summary --out sales.xlsx --overwrite
 ```
 
 ### Example script (`summary.tg`)
@@ -108,11 +130,15 @@ gridcraft-cli tiger summary.tg --entry summarize --arg 0.08 --out summary.xlsx -
 Flags supported by `gridcraft-cli tiger`:
 
 - `--in FILE` or `--sample NAME`: starting workbook (defaults to a blank workbook).
+- `--list-scripts` and `--json`: list Tiger scripts stored inside the workbook (plain names or JSON metadata).
+- `--script NAME`: run a stored Tiger script by name from the input workbook instead of a `.tg` file on disk.
+- `--save-script NAME` and `--replace`: save the given `.tg` file into the workbook under `NAME` without running it (`--replace` required to overwrite an existing name).
+- `--delete-script NAME`: remove a stored Tiger script from the workbook.
 - `--region TAG`: formatting and date-text region (defaults to `en-US`).
 - `--entry FUNC` and repeatable `--arg JSON`: invoke a global Tiger function after top-level execution.
 - `--max-steps N`: override the VM step limit (`0` for unlimited).
-- `--out FILE` and `--overwrite`: save the workbook when the script succeeds (`--overwrite` required to replace `--in`).
+- `--out FILE` and `--overwrite`: save the workbook when the command succeeds (`--overwrite` required to replace `--in`).
 - `--print RANGE` (repeatable), `--sheet S`, `--formulas`, `--csv`: print ranges after the script succeeds.
-- `--quiet`: omit the entry function's JSON return value from stdout (captured `print` output still writes to stdout).
+- `--quiet`: omit the entry function's JSON return value (or saved/deleted script name) from stdout (captured `print` output still writes to stdout).
 
 Exit codes follow [cli.md](cli.md): `0` on success, `1` on script or command failure (with `error: <origin>: <message>` on stderr and nothing saved to `--out`), and `2` on usage errors.

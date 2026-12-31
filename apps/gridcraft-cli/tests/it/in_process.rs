@@ -186,3 +186,62 @@ fn help_write_failures_other_than_a_closed_pipe_return_1() {
     let mut out = Vec::new();
     assert_eq!(gridcraft_cli::run(["eval"], &mut out, &mut Failing(std::io::ErrorKind::StorageFull)), 2);
 }
+
+#[test]
+fn tiger_runs_script_prints_output_saves_workbook_and_invokes_entry() {
+    let dir = Dir::new("tiger");
+    let script = dir.file("totals.tg");
+    let book = dir.file("totals.xlsx");
+    std::fs::write(
+        &script,
+        r#"
+import * as gc from "gridcraft";
+
+gc.run("cell.set", {"cell": "A1", "input": "10"});
+gc.run("cell.set", {"cell": "A2", "input": "15"});
+gc.run("cell.set", {"cell": "A3", "input": "=SUM(A1:A2)"});
+
+function add_bonus(bonus) {
+    const total = gc.get_cell("A3") + bonus;
+    gc.run("cell.set", {"cell": "A4", "input": str(total)});
+    print("total=" + str(total));
+    return {"total": total};
+}
+"#,
+    )
+    .unwrap();
+
+    let (code, out, err) = run(&["tiger", &script, "--entry", "add_bonus", "--arg", "5", "--out", &book]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "total=30\n{\"total\":30}\n");
+    assert!(err.contains("wrote"), "{err}");
+
+    let (code, cat_out, cat_err) = run(&["cat", &book, "--range", "A1:A4", "--csv"]);
+    assert_eq!(code, 0, "{cat_err}");
+    assert_eq!(cat_out.trim(), "10\n15\n25\n30");
+
+    // Re-running with --in and --out pointing at the same file refuses without --overwrite.
+    let (code, _, err) = run(&["tiger", &script, "--in", &book, "--out", &book]);
+    assert_eq!(code, 1);
+    assert!(err.contains("would replace") || err.contains("--overwrite"), "{err}");
+}
+
+#[test]
+fn tiger_reports_syntax_and_step_limit_errors_without_writing_output() {
+    let dir = Dir::new("tiger-err");
+    let bad_script = dir.file("bad.tg");
+    let out_book = dir.file("never-written.xlsx");
+    std::fs::write(&bad_script, "const x = ;\n").unwrap();
+
+    let (code, out, err) = run(&["tiger", &bad_script, "--out", &out_book]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.starts_with("error:") && err.contains("bad.tg:1:"), "{err}");
+    assert!(!std::path::Path::new(&out_book).exists());
+
+    let loop_script = dir.file("loop.tg");
+    std::fs::write(&loop_script, "while (true) {}\n").unwrap();
+    let (code, out, err) = run(&["tiger", &loop_script, "--max-steps", "2000", "--out", &out_book]);
+    assert_eq!((code, out.as_str()), (1, ""));
+    assert!(err.starts_with("error:") && err.contains("step limit"), "{err}");
+    assert!(!std::path::Path::new(&out_book).exists());
+}

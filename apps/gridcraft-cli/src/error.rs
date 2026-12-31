@@ -20,6 +20,8 @@ pub(crate) enum CliError {
     Step { step: usize, origin: String, id: String, message: String },
     #[error("{origin}: {source}")]
     Script { origin: String, source: crate::script::ScriptError },
+    #[error("{0}")]
+    Tiger(Box<gridcraft_script::ScriptFailure>),
     #[error("sandbox-check: {0}")]
     Sandbox(String),
     /// Standard output went away.

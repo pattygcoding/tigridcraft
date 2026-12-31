@@ -5,7 +5,7 @@ use std::path::Path;
 use gridcraft_engine::{Session, core::Region};
 use serde_json::{Value, json};
 
-use crate::args::{CatArgs, Command, ConvertArgs, EvalArgs, FunctionsArgs, InfoArgs, ListArgs, McpArgs, RunArgs, RunStep, SendArgs};
+use crate::args::{CatArgs, Command, ConvertArgs, EvalArgs, FunctionsArgs, InfoArgs, ListArgs, McpArgs, RunArgs, RunStep, SendArgs, TigerArgs};
 use crate::error::{CliError, unicode};
 use crate::script::parse_command;
 use crate::{Io, check, errln, outln, sandbox_check};
@@ -18,6 +18,7 @@ pub(crate) fn dispatch(command: Command, io: &mut Io) -> Result<i32, CliError> {
         Command::Eval(a) => eval(&a, io),
         Command::Cat(a) => cat(&a, io),
         Command::Run(a) => run(&a, io),
+        Command::Tiger(a) => tiger(&a, io),
         Command::Commands(a) => commands(&a, io),
         Command::Functions(a) => functions(&a, io),
         Command::Mcp(a) => mcp(&a, io),
@@ -340,6 +341,51 @@ fn run(a: &RunArgs, io: &mut Io) -> Result<(), CliError> {
                 outln!(io, "{}", serde_json::to_string(&json!({"command": id, "result": r})).unwrap_or_default());
             }
         }
+    }
+    if let Some(out) = &a.out {
+        let out = unicode(out)?;
+        let r = exec(io, &mut s, "file.save", json!({"path": out}))?;
+        errln!(io, "wrote {out} ({} bytes)", r["bytes"]);
+    }
+    for range in &a.print {
+        let range = if range.is_empty() || range == "used" { None } else { Some(range.as_str()) };
+        print_range(io, &mut s, range, a.sheet.as_deref(), a.formulas, a.csv)?;
+    }
+    Ok(())
+}
+
+fn tiger(a: &TigerArgs, io: &mut Io) -> Result<(), CliError> {
+    if let (Some(input), Some(out)) = (&a.input, &a.out) {
+        refuse_replace(input, out, a.overwrite)?;
+    }
+    let source = std::fs::read_to_string(&a.script).map_err(|source| CliError::File { path: a.script.clone(), source })?;
+    let filename = a.script.display().to_string();
+    let mut s = match (&a.input, &a.sample) {
+        (Some(p), _) => open(io, p, a.region)?,
+        (None, Some(name)) => sample(io, name, a.region)?,
+        (None, None) => blank(a.region),
+    };
+    let mut options = gridcraft_script::ScriptOptions::default().with_max_steps(a.max_steps);
+    if let Some(entry) = &a.entry {
+        options = options.with_entry(entry.clone()).with_args(a.args.clone());
+    }
+    let outcome = match gridcraft_script::run_script(&mut s, &source, &filename, &options) {
+        Ok(outcome) => outcome,
+        Err(failure) => {
+            if !failure.output.is_empty() {
+                write!(io.out, "{}", failure.output).map_err(CliError::Stdout)?;
+            }
+            return Err(CliError::Tiger(Box::new(failure)));
+        }
+    };
+    if !outcome.output.is_empty() {
+        write!(io.out, "{}", outcome.output).map_err(CliError::Stdout)?;
+    }
+    if !a.quiet
+        && let Some(ret) = &outcome.return_value
+        && !ret.is_null()
+    {
+        outln!(io, "{}", serde_json::to_string(ret).unwrap_or_default());
     }
     if let Some(out) = &a.out {
         let out = unicode(out)?;

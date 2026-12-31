@@ -50,6 +50,9 @@ pub(crate) enum Command {
     /// Run commands and scripts on a workbook, then save or print it
     #[command(after_help = format!("{SCRIPT_LINES}\n\n{EXIT_STATUS}"))]
     Run(RunArgs),
+    /// Run a Tiger (.tg) script against a workbook, then save or print it
+    #[command(after_help = EXIT_STATUS)]
+    Tiger(TigerArgs),
     /// List the commands
     #[command(after_help = EXIT_STATUS)]
     Commands(ListArgs),
@@ -242,6 +245,52 @@ impl RunArgs {
 /// Parse a single command step for `run --cmd`.
 fn command_step(text: &str) -> Result<Option<Step>, UsageError> {
     parse_command(text).map_err(UsageError::Cmd)
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct TigerArgs {
+    /// The region for date-text calculation (en-US by default)
+    #[arg(long, value_name = "TAG", value_parser = region_arg)]
+    pub(crate) region: Option<&'static gridcraft_engine::core::Region>,
+    /// Start from this workbook
+    #[arg(long = "in", value_name = "FILE", conflicts_with = "sample")]
+    pub(crate) input: Option<PathBuf>,
+    /// Start from a sample workbook
+    #[arg(long, value_name = "NAME")]
+    pub(crate) sample: Option<String>,
+    /// Tiger entry function to invoke after top-level execution
+    #[arg(long, value_name = "FUNC")]
+    pub(crate) entry: Option<String>,
+    /// Positional JSON argument passed to `--entry`; repeatable
+    #[arg(long = "arg", value_name = "JSON", requires = "entry", allow_negative_numbers = true, value_parser = json_value)]
+    pub(crate) args: Vec<Value>,
+    /// Maximum Tiger VM steps per invocation (`0` for unlimited)
+    #[arg(long = "max-steps", value_name = "N", default_value_t = gridcraft_script::DEFAULT_MAX_STEPS)]
+    pub(crate) max_steps: u64,
+    /// Save the workbook here when the script succeeds (by extension)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) out: Option<PathBuf>,
+    /// Allow `--out` to replace `--in`
+    #[arg(long, requires = "out")]
+    pub(crate) overwrite: bool,
+    /// Print a range when the script succeeds (`used` or empty: the used range); repeatable
+    #[arg(long, value_name = "RANGE")]
+    pub(crate) print: Vec<String>,
+    /// The sheet `--print` shows, by name or index
+    #[arg(long, value_name = "S", requires = "print")]
+    pub(crate) sheet: Option<String>,
+    /// `--print` shows formulas instead of values
+    #[arg(long, requires = "print")]
+    pub(crate) formulas: bool,
+    /// `--print` writes CSV instead of an aligned table
+    #[arg(long, requires = "print")]
+    pub(crate) csv: bool,
+    /// Don't print the entry function's JSON return value
+    #[arg(long)]
+    pub(crate) quiet: bool,
+    /// The Tiger script file (.tg) to run
+    #[arg(value_name = "SCRIPT")]
+    pub(crate) script: PathBuf,
 }
 
 #[derive(Args, Debug)]

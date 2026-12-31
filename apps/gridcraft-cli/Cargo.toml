@@ -20,6 +20,7 @@ path = "src/main.rs"
 [dependencies]
 gridcraft-sandbox = { workspace = true }
 gridcraft-engine = { workspace = true }
+gridcraft-script = { workspace = true }
 gridcraft-mcp = { workspace = true }
 # `mcp`: the closed-app choice and starting the desktop app beside the CLI.
 craft-control = { workspace = true, features = ["agents"] }

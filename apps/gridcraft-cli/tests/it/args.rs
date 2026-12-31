@@ -14,7 +14,7 @@ fn run(args: &[&str]) -> Ran {
     Ran { code: o.status.code(), out: String::from_utf8_lossy(&o.stdout).into_owned(), err: String::from_utf8_lossy(&o.stderr).into_owned() }
 }
 
-const SUBCOMMANDS: [&str; 11] = ["info", "convert", "eval", "cat", "check", "run", "commands", "functions", "mcp", "send", "sandbox-check"];
+const SUBCOMMANDS: [&str; 12] = ["info", "convert", "eval", "cat", "check", "run", "tiger", "commands", "functions", "mcp", "send", "sandbox-check"];
 
 /// A usage error: exit 2, nothing on stdout, `error:` and the offending argument on stderr.
 fn usage_error(args: &[&str], names: &str) {
@@ -43,7 +43,7 @@ fn every_subcommand_answers_help_and_version_on_stdout() {
 
 #[test]
 fn an_unknown_option_is_refused_by_name_in_every_subcommand() {
-    for sub in ["info", "convert", "eval", "cat", "check", "run", "commands", "functions", "mcp", "send", "sandbox-check"] {
+    for sub in SUBCOMMANDS {
         usage_error(&[sub, "--no-such-option"], "--no-such-option");
     }
     // An option of another subcommand is not this one's.
@@ -62,6 +62,7 @@ fn a_missing_or_extra_argument_is_a_usage_error() {
     usage_error(&["send", "7979"], "METHOD");
     usage_error(&["run", "--in"], "--in");
     usage_error(&["run", "--cmd"], "--cmd");
+    usage_error(&["tiger"], "SCRIPT");
     usage_error(&["commands", "a", "b"], "b");
 }
 
@@ -83,6 +84,10 @@ fn conflicting_flags_are_refused_before_anything_starts() {
     // `--print` carries the options that shape it.
     usage_error(&["run", "--csv"], "--print");
     usage_error(&["run", "--sheet", "1"], "--print");
+    usage_error(&["tiger", "a.tg", "--in", "a.xlsx", "--sample", "sales"], "--sample");
+    usage_error(&["tiger", "a.tg", "--arg", "1"], "--entry");
+    usage_error(&["tiger", "a.tg", "--csv"], "--print");
+    usage_error(&["tiger", "a.tg", "--overwrite"], "--out");
 }
 
 #[test]
@@ -91,6 +96,7 @@ fn a_value_that_cannot_mean_anything_is_a_usage_error() {
     usage_error(&["check", "x.xlsx", "--tolerance", "nan"], "--tolerance");
     usage_error(&["check", "x.xlsx", "--max-report", "many"], "--max-report");
     usage_error(&["run", "--cmd", "x={bad"], "--cmd");
+    usage_error(&["tiger", "a.tg", "--entry", "main", "--arg", "{bad"], "--arg");
     usage_error(&["send", "7979", "m", "{bad"], "JSON");
 }
 

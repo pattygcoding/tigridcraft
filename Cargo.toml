@@ -23,6 +23,7 @@ gridcraft-calc = { path = "crates/calc" }
 gridcraft-xlsx = { path = "crates/xlsx" }
 gridcraft-chart = { path = "crates/chart" }
 gridcraft-engine = { path = "crates/engine" }
+gridcraft-script = { path = "crates/script" }
 gridcraft-ui-egui = { path = "crates/ui-egui" }
 gridcraft-mcp = { path = "crates/mcp" }
 gridcraft-pdf = { path = "crates/pdf" }
@@ -65,6 +66,8 @@ craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "d525cf
 
 # foundation
 thiserror = "2"
+# Tiger in-process scripting runtime (pinned commit with Rust embedding API).
+tiger-evaluator = { git = "https://github.com/pattygcoding/Tiger-Programming-Language.git", rev = "ab2479ed99080c15007d479ad1757ce8bf34ead5" }
 # Command lines: clap derive types, with completions and man pages generated from them (RFC-0018).
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4"

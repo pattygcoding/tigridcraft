@@ -3218,6 +3218,7 @@ dependencies = [
  "gridcraft-engine",
  "gridcraft-mcp",
  "gridcraft-sandbox",
+ "gridcraft-script",
  "log",
  "quick-xml 0.42.0",
  "serde_json",
@@ -3365,6 +3366,17 @@ dependencies = [
  "nix",
  "seccompiler",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "gridcraft-script"
+version = "0.20.0"
+dependencies = [
+ "gridcraft-engine",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tiger-evaluator",
 ]
 
 [[package]]
@@ -6831,6 +6843,56 @@ dependencies = [
  "quick-error",
  "weezl",
  "zune-jpeg",
+]
+
+[[package]]
+name = "tiger-ast"
+version = "0.1.0"
+source = "git+https://github.com/pattygcoding/Tiger-Programming-Language.git?rev=ab2479ed99080c15007d479ad1757ce8bf34ead5#ab2479ed99080c15007d479ad1757ce8bf34ead5"
+dependencies = [
+ "tiger-lexer",
+]
+
+[[package]]
+name = "tiger-evaluator"
+version = "0.1.0"
+source = "git+https://github.com/pattygcoding/Tiger-Programming-Language.git?rev=ab2479ed99080c15007d479ad1757ce8bf34ead5#ab2479ed99080c15007d479ad1757ce8bf34ead5"
+dependencies = [
+ "regex",
+ "tiger-ast",
+ "tiger-format",
+ "tiger-lexer",
+ "tiger-object",
+ "tiger-parser",
+]
+
+[[package]]
+name = "tiger-format"
+version = "0.1.0"
+source = "git+https://github.com/pattygcoding/Tiger-Programming-Language.git?rev=ab2479ed99080c15007d479ad1757ce8bf34ead5#ab2479ed99080c15007d479ad1757ce8bf34ead5"
+
+[[package]]
+name = "tiger-lexer"
+version = "0.1.0"
+source = "git+https://github.com/pattygcoding/Tiger-Programming-Language.git?rev=ab2479ed99080c15007d479ad1757ce8bf34ead5#ab2479ed99080c15007d479ad1757ce8bf34ead5"
+
+[[package]]
+name = "tiger-object"
+version = "0.1.0"
+source = "git+https://github.com/pattygcoding/Tiger-Programming-Language.git?rev=ab2479ed99080c15007d479ad1757ce8bf34ead5#ab2479ed99080c15007d479ad1757ce8bf34ead5"
+dependencies = [
+ "tiger-ast",
+ "tiger-format",
+ "tiger-lexer",
+]
+
+[[package]]
+name = "tiger-parser"
+version = "0.1.0"
+source = "git+https://github.com/pattygcoding/Tiger-Programming-Language.git?rev=ab2479ed99080c15007d479ad1757ce8bf34ead5#ab2479ed99080c15007d479ad1757ce8bf34ead5"
+dependencies = [
+ "tiger-ast",
+ "tiger-lexer",
 ]
 
 [[package]]

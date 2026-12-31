@@ -37,6 +37,7 @@ cargo install --path apps/gridcraft-cli     # or: cargo run -p gridcraft-cli -- 
 | `cat <file> [--range R] [--sheet S] [--formulas] [--csv]` | `gridcraft-cli cat book.xlsx --range A1:F20` — aligned table of displayed values. |
 | `check <file-or-dir>... [--json] [--tolerance 1e-9] [--max-report N]` | `gridcraft-cli check corpus/` — calc oracle and XLSX round-trip fidelity, see below. |
 | `run …` | see below |
+| `tiger <script.tg> …` | `gridcraft-cli tiger report.tg --in book.xlsx --out out.xlsx` — run an in-process Tiger script against a workbook, see [tiger-scripting.md](tiger-scripting.md). |
 | `commands [--json] [--search X]` | `gridcraft-cli commands --search border` — every command with its parameter docs. |
 | `functions [--json] [--search X] [--category C]` | `gridcraft-cli functions --search lookup` |
 | `mcp [--headless] [--when-closed launch\|headless\|error] [--in FILE \| --sample NAME] [--region TAG] [root options]` | MCP server on stdio. `--headless`, `--in`, `--sample`, and `--region` select a session without a window and require both `--automation-read-root DIR` and `--automation-write-root DIR`. Either missing root causes a usage error (exit 2). Plain `mcp` uses [launcher settings](mcp.md#agents-in-the-open-window) and accepts either root as an optional override. Without a settings directory, plain `mcp` requires both roots for its headless fallback. `--connect PORT` (a `gridcraft --control` app) is deprecated. See [folder access](mcp.md#restrict-file-access-to-a-folder). |
@@ -44,7 +45,7 @@ cargo install --path apps/gridcraft-cli     # or: cargo run -p gridcraft-cli -- 
 
 ## Region for date-text formulas
 
-`info`, `convert`, `eval`, `cat`, `run`, `check` and local `mcp` accept `--region TAG`
+`info`, `convert`, `eval`, `cat`, `run`, `tiger`, `check` and local `mcp` accept `--region TAG`
 (for example `it-IT`, `en-GB` or `ja-JP`). The tag is validated and applied before a
 workbook's first recalculation. Omit it for en-US; it is independent of interface language.
 Tags are case-insensitive and accept `_` in place of `-`. Unknown tags are usage errors.

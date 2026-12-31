@@ -6,10 +6,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gridcraft_engine::{Session, io};
+use gridcraft_engine::{Session, Trust, io};
 use gridcraft_script::{
-    BackgroundRun, MAX_TIGER_SCRIPT_CHARS, MAX_TIGER_SCRIPTS, ScriptOptions, TIGER_SCRIPT_VERSION, TigerRuntime, delete_stored_script,
-    list_stored_scripts, load_stored_script, run_script, run_stored_script, save_stored_script,
+    BackgroundEventRun, BackgroundRun, EventTrustDecision, EventTrustState, MAX_TIGER_SCRIPT_CHARS, MAX_TIGER_SCRIPTS, ScriptOptions,
+    TIGER_SCRIPT_VERSION, TigerEvent, TigerRuntime, TigerTrigger, TigerTriggerScope, delete_stored_script, evaluate_event_trust, list_stored_scripts,
+    load_stored_script, run_event_handlers, run_script, run_stored_script, save_stored_script, save_stored_script_with_trigger,
 };
 use serde_json::json;
 
@@ -448,4 +449,286 @@ gc.run("cell.set", {"cell": "A1", "input": "from-script"});
     assert_eq!(err.kind, "host error");
     assert!(err.message.contains("changed while the script was running"), "{err}");
     assert_eq!(session.execute_headless("cell.get", json!({"cell": "A1"})).unwrap()["value"], json!("live-edit"));
+}
+
+#[test]
+fn event_handlers_run_for_open_and_scoped_edit_and_expose_event_context() {
+    let mut session = blank_session();
+    session.execute_headless("home.insertSheet", json!({"name": "Log"})).expect("add Log sheet");
+    session.execute_headless("sheet.activate", json!({"sheet": "Sheet1"})).expect("back to Sheet1");
+
+    save_stored_script(
+        &mut session,
+        "ManualOnly",
+        "import * as gc from \"gridcraft\"; gc.run(\"cell.set\", {\"cell\": \"Z1\", \"input\": \"manual\"});",
+        false,
+    )
+    .expect("save manual");
+    save_stored_script_with_trigger(
+        &mut session,
+        "InitOpen",
+        r#"
+import * as gc from "gridcraft";
+const ev = gc.event();
+gc.run("cell.set", {"cell": "A1", "input": "opened:" + ev["type"]});
+print("open-ran");
+"#,
+        TigerTrigger::Open,
+        None,
+        false,
+    )
+    .expect("save open");
+    save_stored_script_with_trigger(
+        &mut session,
+        "WatchB",
+        r#"
+import * as gc from "gridcraft";
+const ev = gc.event();
+gc.run("cell.set", {"cell": "C1", "input": ev["sheet"] + "!" + ev["cell"]});
+print("edit-ran:" + ev["cell"]);
+"#,
+        TigerTrigger::Edit,
+        Some(TigerTriggerScope { sheet: Some("Sheet1".into()), range: Some("B1:B5".into()) }),
+        false,
+    )
+    .expect("save edit");
+
+    // Open event runs only InitOpen, not ManualOnly or WatchB.
+    let open_summary = run_event_handlers(&mut session, &TigerEvent::Open, &ScriptOptions::default());
+    assert!(open_summary.is_ok());
+    assert!(open_summary.any_changed);
+    assert_eq!(open_summary.matched(), 1);
+    assert_eq!(open_summary.combined_output(), "open-ran\n");
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A1"})).unwrap()["value"], json!("opened:open"));
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "Z1"})).unwrap()["value"], json!(null));
+
+    // Edit outside scope matches nothing.
+    let miss_range = run_event_handlers(&mut session, &TigerEvent::edit_a1("Sheet1", "A2").unwrap(), &ScriptOptions::default());
+    assert_eq!(miss_range.matched(), 0);
+    assert!(!miss_range.any_changed);
+
+    let miss_sheet = run_event_handlers(&mut session, &TigerEvent::edit_a1("Log", "B2").unwrap(), &ScriptOptions::default());
+    assert_eq!(miss_sheet.matched(), 0);
+
+    // Edit inside scope runs WatchB and writes C1.
+    let hit = run_event_handlers(&mut session, &TigerEvent::edit_a1("Sheet1", "B3").unwrap(), &ScriptOptions::default());
+    assert!(hit.is_ok());
+    assert!(hit.any_changed);
+    assert_eq!(hit.matched(), 1);
+    assert_eq!(hit.combined_output(), "edit-ran:B3\n");
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "C1"})).unwrap()["value"], json!("Sheet1!B3"));
+
+    // Undo labels follow existing "Run Tiger Script: <name>.tg" convention.
+    let undo = session.execute_headless("history.list", json!({})).unwrap()["undo"].clone();
+    assert_eq!(undo[0], json!("Run Tiger Script: WatchB.tg"));
+    assert_eq!(undo[1], json!("Run Tiger Script: InitOpen.tg"));
+}
+
+#[test]
+fn edit_hook_modifying_its_own_watched_range_does_not_recurse_and_view_only_pushes_no_undo() {
+    let mut session = blank_session();
+    session.execute_headless("cell.set", json!({"cell": "A1", "input": "1"})).expect("seed A1");
+
+    // Hook reads A1, increments A1 (inside its own watched range A1:A5!), and writes back.
+    save_stored_script_with_trigger(
+        &mut session,
+        "SelfEdit",
+        r#"
+import * as gc from "gridcraft";
+const v = gc.get_cell("A1");
+gc.run("cell.set", {"cell": "A1", "input": str(v + 1)});
+"#,
+        TigerTrigger::Edit,
+        Some(TigerTriggerScope { sheet: None, range: Some("A1:A5".into()) }),
+        false,
+    )
+    .expect("save self edit");
+
+    // View-only hook prints without mutating the workbook.
+    save_stored_script_with_trigger(
+        &mut session,
+        "ViewOnly",
+        r#"
+import * as gc from "gridcraft";
+print("saw=" + str(gc.get_cell("A1")));
+"#,
+        TigerTrigger::Edit,
+        Some(TigerTriggerScope { sheet: None, range: Some("A1:A5".into()) }),
+        false,
+    )
+    .expect("save view only");
+
+    let undo_before = session.execute_headless("history.list", json!({})).unwrap()["undo"].as_array().unwrap().len();
+    let summary = run_event_handlers(&mut session, &TigerEvent::edit_a1("Sheet1", "A1").unwrap(), &ScriptOptions::default());
+    assert!(summary.is_ok());
+    assert!(!summary.skipped_reentrant);
+    assert_eq!(summary.matched(), 2);
+    // SelfEdit ran exactly once (1 -> 2), never looped.
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A1"})).unwrap()["value"], json!(2.0));
+    assert_eq!(summary.combined_output(), "saw=2\n");
+
+    // Only SelfEdit pushed an undo step; ViewOnly pushed none.
+    let undo_after = session.execute_headless("history.list", json!({})).unwrap()["undo"].as_array().unwrap().clone();
+    assert_eq!(undo_after.len(), undo_before + 1, "view-only hook must not push undo: {undo_after:?}");
+    assert_eq!(undo_after[0], json!("Run Tiger Script: SelfEdit.tg"));
+}
+
+#[test]
+fn failing_hook_rolls_back_only_its_own_changes_while_later_hooks_still_run() {
+    let mut session = blank_session();
+    session.execute_headless("cell.set", json!({"cell": "B1", "input": "keep"})).expect("seed B1");
+
+    save_stored_script_with_trigger(
+        &mut session,
+        "FirstOk",
+        "import * as gc from \"gridcraft\"; gc.run(\"cell.set\", {\"cell\": \"A1\", \"input\": \"first\"});",
+        TigerTrigger::Open,
+        None,
+        false,
+    )
+    .expect("save first");
+    save_stored_script_with_trigger(
+        &mut session,
+        "MiddleBoom",
+        r#"
+import * as gc from "gridcraft";
+gc.run("cell.set", {"cell": "B1", "input": "corrupted"});
+print("middle-before-boom");
+throw "middle failed";
+"#,
+        TigerTrigger::Open,
+        None,
+        false,
+    )
+    .expect("save middle");
+    save_stored_script_with_trigger(
+        &mut session,
+        "LastOk",
+        "import * as gc from \"gridcraft\"; gc.run(\"cell.set\", {\"cell\": \"C1\", \"input\": \"last\"});",
+        TigerTrigger::Open,
+        None,
+        false,
+    )
+    .expect("save last");
+
+    let summary = run_event_handlers(&mut session, &TigerEvent::Open, &ScriptOptions::default());
+    assert!(!summary.is_ok());
+    assert!(!summary.cancelled);
+    assert!(summary.any_changed);
+    assert_eq!(summary.matched(), 3);
+    assert_eq!(summary.succeeded(), 2);
+    assert_eq!(summary.failed(), 1);
+    let failures: Vec<_> = summary.failures().collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].0, "MiddleBoom");
+    assert_eq!(failures[0].1.kind, "throw");
+
+    // FirstOk and LastOk committed; MiddleBoom rolled back B1 cleanly.
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A1"})).unwrap()["value"], json!("first"));
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "B1"})).unwrap()["value"], json!("keep"));
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "C1"})).unwrap()["value"], json!("last"));
+
+    // Undo steps exist for LastOk then FirstOk, with nothing from MiddleBoom.
+    let undo = session.execute_headless("history.list", json!({})).unwrap()["undo"].clone();
+    assert_eq!(undo[0], json!("Run Tiger Script: LastOk.tg"));
+    assert_eq!(undo[1], json!("Run Tiger Script: FirstOk.tg"));
+}
+
+#[test]
+fn cancel_stops_remaining_event_handlers_in_sync_and_background_runs() {
+    let mut session = blank_session();
+    save_stored_script_with_trigger(
+        &mut session,
+        "LoopHook",
+        r#"
+import * as gc from "gridcraft";
+gc.run("cell.set", {"cell": "A1", "input": "mutated"});
+while (true) {}
+"#,
+        TigerTrigger::Open,
+        None,
+        false,
+    )
+    .expect("save loop hook");
+    save_stored_script_with_trigger(
+        &mut session,
+        "NeverRuns",
+        "import * as gc from \"gridcraft\"; gc.run(\"cell.set\", {\"cell\": \"B1\", \"input\": \"should-not-run\"});",
+        TigerTrigger::Open,
+        None,
+        false,
+    )
+    .expect("save second hook");
+
+    // Synchronous cancel stops LoopHook and never starts NeverRuns.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let trip = Arc::clone(&cancel);
+    let waiter = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        trip.store(true, Ordering::Release);
+    });
+    let summary = run_event_handlers(&mut session, &TigerEvent::Open, &ScriptOptions::default().with_max_steps(0).with_cancel_flag(cancel));
+    waiter.join().expect("join");
+    assert!(summary.cancelled);
+    assert_eq!(summary.matched(), 1, "remaining hook must not run after cancel");
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A1"})).unwrap()["value"], json!(null));
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "B1"})).unwrap()["value"], json!(null));
+
+    // BackgroundEventRun cancel also leaves live workbook untouched.
+    let bg = BackgroundEventRun::start(&session, TigerEvent::Open, ScriptOptions::default().with_max_steps(0)).expect("start bg event");
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    bg.cancel();
+    let res = bg.wait();
+    assert!(res.is_cancelled());
+    let bg_summary = res.apply(&mut session).expect("apply cancelled bg event");
+    assert!(bg_summary.cancelled);
+    assert!(!bg_summary.any_changed);
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A1"})).unwrap()["value"], json!(null));
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "B1"})).unwrap()["value"], json!(null));
+}
+
+#[test]
+fn background_event_run_adopts_per_handler_undo_steps_and_trust_helper_gates_untrusted_files() {
+    let mut session = blank_session();
+    save_stored_script_with_trigger(
+        &mut session,
+        "HookOne",
+        "import * as gc from \"gridcraft\"; gc.run(\"cell.set\", {\"cell\": \"A1\", \"input\": \"10\"});",
+        TigerTrigger::Open,
+        None,
+        false,
+    )
+    .expect("save hook 1");
+    save_stored_script_with_trigger(
+        &mut session,
+        "HookTwo",
+        "import * as gc from \"gridcraft\"; gc.run(\"cell.set\", {\"cell\": \"A2\", \"input\": \"=A1*5\"});",
+        TigerTrigger::Open,
+        None,
+        false,
+    )
+    .expect("save hook 2");
+
+    let bg = BackgroundEventRun::start(&session, TigerEvent::Open, ScriptOptions::default()).expect("start bg");
+    let summary = bg.wait().apply(&mut session).expect("apply bg");
+    assert!(summary.is_ok());
+    assert!(summary.any_changed);
+    assert_eq!(summary.matched(), 2);
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A2"})).unwrap()["value"], json!(50.0));
+
+    // Each mutating handler became its own undo step.
+    let undo = session.execute_headless("history.list", json!({})).unwrap()["undo"].clone();
+    assert_eq!(undo[0], json!("Run Tiger Script: HookTwo.tg"));
+    assert_eq!(undo[1], json!("Run Tiger Script: HookOne.tg"));
+
+    // Undo once removes only HookTwo, leaving HookOne intact.
+    session.execute_headless("edit.undo", json!({})).expect("undo hook 2");
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A1"})).unwrap()["value"], json!(10.0));
+    assert_eq!(session.execute_headless("cell.get", json!({"cell": "A2"})).unwrap()["value"], json!(null));
+
+    // Trust gating decision helper checks.
+    assert_eq!(evaluate_event_trust(Trust::FromFile, None, true), EventTrustDecision::Prompt);
+    assert_eq!(evaluate_event_trust(Trust::FromFile, Some(EventTrustState::Denied), true), EventTrustDecision::Disabled);
+    assert_eq!(evaluate_event_trust(Trust::FromFile, Some(EventTrustState::Allowed), true), EventTrustDecision::Run);
+    assert_eq!(evaluate_event_trust(Trust::Local, None, true), EventTrustDecision::Run);
 }

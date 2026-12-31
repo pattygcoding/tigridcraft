@@ -5,7 +5,9 @@ use std::time::Duration;
 use egui::{Key, vec2};
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use gridcraft_engine::{Session, Trust, io};
-use gridcraft_script::{list_stored_scripts, load_stored_script, save_stored_script};
+use gridcraft_script::{
+    TigerTrigger, TigerTriggerScope, list_stored_scripts, load_stored_script, save_stored_script, save_stored_script_with_trigger,
+};
 use gridcraft_ui_egui::dialogs::tiger_script::{DEFAULT_SOURCE, UNDO_LABEL, load_script_into_editor};
 use gridcraft_ui_egui::ribbon::{RibbonOverflow, TABS};
 use gridcraft_ui_egui::{SheetApp, monotonic_ms};
@@ -397,4 +399,172 @@ print("result=" + str(gridcraft.get_cell("A3")));
     h.get_by_label("Close").click();
     h.run_steps(4);
     assert!(h.state().dialog.is_none(), "Close button closes dialog after completion");
+}
+
+#[test]
+fn dialog_runs_on_picker_and_scope_fields_save_load_and_round_trip() {
+    let mut h = app_at(1200.0, crate::support::blank_session(), "Tiger");
+    h.get_by_label("Run Script").click();
+    h.run_steps(4);
+
+    // Initially Manual: Sheet/Range scope fields are hidden.
+    assert_eq!(h.state().tiger_script.trigger, TigerTrigger::Manual);
+    assert!(h.query_by_label("Runs on").is_some(), "Runs on picker is present");
+    assert!(h.query_by_label("Sheet:").is_none(), "Sheet scope hidden for Manual trigger");
+    assert!(h.query_by_label("Range:").is_none(), "Range scope hidden for Manual trigger");
+
+    // Save a new script with After cell edit trigger + sheet and range scope.
+    let hook_src = r#"import * as gc from "gridcraft";
+const ev = gc.event();
+gc.run("cell.set", {"cell": "D1", "input": "edited:" + ev["cell"]});
+"#;
+    h.state_mut().tiger_script.script_name = "WatchSales".into();
+    h.state_mut().tiger_script.source = hook_src.into();
+    h.state_mut().tiger_script.trigger = TigerTrigger::Edit;
+    h.state_mut().tiger_script.scope_sheet = "Sheet1".into();
+    h.state_mut().tiger_script.scope_range = "b2:c5".into();
+    h.run_steps(3);
+
+    // With After cell edit chosen, Sheet and Range scope fields are rendered and accessible.
+    assert!(h.query_by_label("Sheet:").is_some(), "Sheet scope shown for After cell edit");
+    assert!(h.query_by_label("Range:").is_some(), "Range scope shown for After cell edit");
+    h.check_accessibility();
+
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("Saved script “WatchSales” (edit (Sheet1!B2:C5))").is_some(), "status reflects trigger and canonical scope");
+    assert_eq!(h.state().tiger_script.scope_range, "B2:C5", "range normalized on save");
+
+    let saved = load_stored_script(&mut h.state_mut().session, "WatchSales").expect("load saved");
+    assert_eq!(saved.trigger, TigerTrigger::Edit);
+    assert_eq!(saved.scope, Some(TigerTriggerScope { sheet: Some("Sheet1".into()), range: Some("B2:C5".into()) }));
+
+    // Changing the trigger on an existing script via the Runs on combo box saves it immediately.
+    h.get_by_label("Runs on").click();
+    h.run_steps(3);
+    h.get_by_label("Workbook open").click();
+    h.run_steps(4);
+    assert_eq!(h.state().tiger_script.trigger, TigerTrigger::Open);
+    assert!(h.state().tiger_script.scope_sheet.is_empty());
+    assert!(h.state().tiger_script.scope_range.is_empty());
+    let updated = load_stored_script(&mut h.state_mut().session, "WatchSales").expect("load updated");
+    assert_eq!(updated.trigger, TigerTrigger::Open);
+    assert_eq!(updated.scope, None);
+
+    // Switch back to After cell edit with scope, save, round-trip through .xlsx, and reload in a fresh harness.
+    h.state_mut().tiger_script.trigger = TigerTrigger::Edit;
+    h.state_mut().tiger_script.scope_sheet = "Sheet1".into();
+    h.state_mut().tiger_script.scope_range = "A1:B4".into();
+    h.run_steps(2);
+    h.get_by_label("Save").click();
+    h.run_steps(4);
+
+    // Dark theme accessibility check with scope controls visible.
+    h.state_mut().ui.dark = true;
+    h.run_steps(3);
+    h.check_accessibility();
+
+    let bytes = io::save_bytes(&h.state().session.doc().unwrap().wb, "triggers.xlsx").expect("save xlsx");
+    let (reopened_wb, warnings) = io::open_bytes("triggers.xlsx", &bytes).expect("open xlsx");
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    let mut reopened_session = Session::new();
+    reopened_session.add_document(gridcraft_engine::DocState::from_saved(reopened_wb, None, "triggers.xlsx".into(), Trust::FromFile));
+    let mut h2 = app_at(1200.0, reopened_session, "Tiger");
+    h2.get_by_label("Run Script").click();
+    h2.run_steps(4);
+
+    assert_eq!(h2.state().tiger_script.selected_script.as_deref(), Some("WatchSales"));
+    assert_eq!(h2.state().tiger_script.trigger, TigerTrigger::Edit);
+    assert_eq!(h2.state().tiger_script.scope_sheet, "Sheet1");
+    assert_eq!(h2.state().tiger_script.scope_range, "A1:B4");
+    h2.check_accessibility();
+}
+
+/// Scripted harness flow covering: untrusted workbook trust gate (`Run` / `Don't run`), status bar
+/// disabled indicator, on-open execution once allowed, and after-cell-edit trigger execution via
+/// `SheetApp::run("cell.set", ...)` (model-level edit command through the harness).
+#[test]
+fn untrusted_workbook_gates_open_and_edit_hooks_until_user_clicks_run() {
+    let mut seed = crate::support::blank_session();
+    save_stored_script_with_trigger(
+        &mut seed,
+        "OnOpenInit",
+        r#"import * as gc from "gridcraft";
+gc.run("cell.set", {"cell": "A1", "input": "opened"});
+"#,
+        TigerTrigger::Open,
+        None,
+        false,
+    )
+    .expect("save open hook");
+    save_stored_script_with_trigger(
+        &mut seed,
+        "OnEditWatch",
+        r#"import * as gc from "gridcraft";
+const ev = gc.event();
+const val = gc.get_cell(ev["cell"]);
+gc.run("cell.set", {"cell": "C1", "input": str(val) + ":" + ev["cell"]});
+"#,
+        TigerTrigger::Edit,
+        Some(TigerTriggerScope { sheet: Some("Sheet1".into()), range: Some("B1:B5".into()) }),
+        false,
+    )
+    .expect("save edit hook");
+
+    let bytes = io::save_bytes(&seed.doc().unwrap().wb, "untrusted-hooks.xlsx").expect("save xlsx");
+    let (wb, warnings) = io::open_bytes("untrusted-hooks.xlsx", &bytes).expect("open xlsx");
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    // Open as untrusted file: trust notice bar appears, disabled indicator is shown, and no hook runs.
+    let mut untrusted_session = Session::new();
+    untrusted_session.add_document(gridcraft_engine::DocState::from_saved(wb.clone(), None, "untrusted-hooks.xlsx".into(), Trust::FromFile));
+    let mut h = app_at(1200.0, untrusted_session, "Home");
+
+    assert!(h.query_by_label_contains("automatic Tiger scripts").is_some(), "trust prompt notice bar shown");
+    assert!(h.query_by_label("Run").is_some(), "Run trust button present");
+    assert!(h.query_by_label("Don't run").is_some(), "Don't run trust button present");
+    assert!(h.query_by_label("Tiger event scripts disabled").is_some(), "status bar disabled indicator shown");
+    assert_eq!(cell_value(&mut h, "A1"), json!(null), "on-open hook must not run before approval");
+    h.check_accessibility();
+
+    // Edits before approval must NOT fire after-edit hooks.
+    h.state_mut().run("cell.set", json!({"cell": "B2", "input": "before"})).expect("edit B2");
+    h.run_steps(4);
+    wait_until_script_idle(&mut h);
+    assert_eq!(cell_value(&mut h, "C1"), json!(null), "edit hook blocked while trust is pending");
+
+    // Clicking Don't run dismisses the notice bar, keeps scripts disabled, and blocks edits.
+    h.get_by_label("Don't run").click();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("automatic Tiger scripts").is_none(), "prompt dismissed after Don't run");
+    assert!(h.query_by_label("Tiger event scripts disabled").is_some(), "disabled indicator stays visible");
+    h.state_mut().run("cell.set", json!({"cell": "B2", "input": "still-blocked"})).expect("edit B2 again");
+    h.run_steps(4);
+    wait_until_script_idle(&mut h);
+    assert_eq!(cell_value(&mut h, "C1"), json!(null), "edit hook stays blocked after Don't run");
+
+    // Clicking the status bar indicator re-opens the prompt; clicking Run approves for the session
+    // and executes the on-open handler immediately.
+    h.get_by_label("Tiger event scripts disabled").click();
+    h.run_steps(4);
+    assert!(h.query_by_label("Run").is_some(), "trust prompt re-opened from status bar indicator");
+
+    h.get_by_label("Run").click();
+    h.run_steps(2);
+    wait_until_script_idle(&mut h);
+    assert_eq!(cell_value(&mut h, "A1"), json!("opened"), "on-open handler ran after clicking Run");
+    assert!(h.query_by_label("Tiger event scripts disabled").is_none(), "disabled indicator clears once allowed");
+
+    // Now editing an in-scope cell (B3) fires OnEditWatch through the background runner.
+    h.state_mut().run("cell.set", json!({"cell": "B3", "input": "42"})).expect("edit B3");
+    h.run_steps(2);
+    wait_until_script_idle(&mut h);
+    assert_eq!(cell_value(&mut h, "C1"), json!("42:B3"), "after-edit hook ran for in-scope cell B3");
+
+    // Editing an out-of-scope cell (E1) does NOT fire OnEditWatch.
+    h.state_mut().run("cell.set", json!({"cell": "E1", "input": "ignored"})).expect("edit E1");
+    h.run_steps(4);
+    wait_until_script_idle(&mut h);
+    assert_eq!(cell_value(&mut h, "C1"), json!("42:B3"), "out-of-scope edit does not trigger hook");
 }

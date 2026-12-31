@@ -247,6 +247,25 @@ fn command_step(text: &str) -> Result<Option<Step>, UsageError> {
     parse_command(text).map_err(UsageError::Cmd)
 }
 
+/// Event kind accepted by `gridcraft-cli tiger --run-handlers`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TigerHandlerEvent {
+    Open,
+    Edit,
+}
+
+fn tiger_trigger_arg(text: &str) -> Result<gridcraft_script::TigerTrigger, UsageError> {
+    gridcraft_script::TigerTrigger::parse(text).map_err(|_| UsageError::TigerTrigger(text.to_owned()))
+}
+
+fn tiger_handler_event_arg(text: &str) -> Result<TigerHandlerEvent, UsageError> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "open" => Ok(TigerHandlerEvent::Open),
+        "edit" => Ok(TigerHandlerEvent::Edit),
+        _ => Err(UsageError::TigerHandlerEvent(text.to_owned())),
+    }
+}
+
 #[derive(Args, Debug)]
 pub(crate) struct TigerArgs {
     /// The region for date-text calculation (en-US by default)
@@ -259,7 +278,7 @@ pub(crate) struct TigerArgs {
     #[arg(long, value_name = "NAME")]
     pub(crate) sample: Option<String>,
     /// List Tiger scripts stored inside the workbook
-    #[arg(long = "list-scripts", conflicts_with_all = ["script", "stored_script", "save_script", "delete_script", "entry", "out", "print"])]
+    #[arg(long = "list-scripts", conflicts_with_all = ["script", "stored_script", "save_script", "delete_script", "run_handlers", "entry", "out", "print"])]
     pub(crate) list_scripts: bool,
     /// JSON alone on stdout (with `--list-scripts`)
     #[arg(long, requires = "list_scripts")]
@@ -268,14 +287,32 @@ pub(crate) struct TigerArgs {
     #[arg(long = "script", value_name = "NAME", conflicts_with_all = ["script", "save_script", "delete_script"])]
     pub(crate) stored_script: Option<String>,
     /// Save the `.tg` script file into the workbook under this name (without running it)
-    #[arg(long = "save-script", value_name = "NAME", requires = "script", conflicts_with_all = ["entry", "delete_script"])]
+    #[arg(long = "save-script", value_name = "NAME", requires = "script", conflicts_with_all = ["entry", "delete_script", "run_handlers"])]
     pub(crate) save_script: Option<String>,
     /// Allow `--save-script` to replace an existing script with the same name
     #[arg(long, requires = "save_script")]
     pub(crate) replace: bool,
+    /// Trigger for `--save-script`: manual (default), open, or edit
+    #[arg(long, value_name = "TRIGGER", requires = "save_script", value_parser = tiger_trigger_arg)]
+    pub(crate) trigger: Option<gridcraft_script::TigerTrigger>,
+    /// Optional sheet scope for `--save-script --trigger edit`
+    #[arg(long = "scope-sheet", value_name = "SHEET", requires = "save_script")]
+    pub(crate) scope_sheet: Option<String>,
+    /// Optional A1 range scope for `--save-script --trigger edit` (e.g. A1:C10)
+    #[arg(long = "scope-range", value_name = "RANGE", requires = "save_script")]
+    pub(crate) scope_range: Option<String>,
     /// Delete a Tiger script stored inside the workbook by name
-    #[arg(long = "delete-script", value_name = "NAME", conflicts_with_all = ["script", "entry", "print"])]
+    #[arg(long = "delete-script", value_name = "NAME", conflicts_with_all = ["script", "entry", "print", "run_handlers"])]
     pub(crate) delete_script: Option<String>,
+    /// Opt-in: run stored Tiger event handlers matching this event (`open` or `edit`)
+    #[arg(long = "run-handlers", value_name = "EVENT", value_parser = tiger_handler_event_arg)]
+    pub(crate) run_handlers: Option<TigerHandlerEvent>,
+    /// Edited cell for `--run-handlers edit` (A1 or Sheet!A1; defaults to A1)
+    #[arg(long = "event-cell", value_name = "CELL", requires = "run_handlers")]
+    pub(crate) event_cell: Option<String>,
+    /// Sheet name for `--run-handlers edit` (defaults to the active sheet)
+    #[arg(long = "event-sheet", value_name = "SHEET", requires = "run_handlers")]
+    pub(crate) event_sheet: Option<String>,
     /// Tiger entry function to invoke after top-level execution
     #[arg(long, value_name = "FUNC")]
     pub(crate) entry: Option<String>,
@@ -424,6 +461,10 @@ pub(crate) enum UsageError {
     WhenClosed(String),
     #[error("expected a folder path, not an empty one")]
     EmptyRoot,
+    #[error("expected manual, open, or edit for `--trigger`, not `{0}`")]
+    TigerTrigger(String),
+    #[error("expected open or edit for `--run-handlers`, not `{0}`")]
+    TigerHandlerEvent(String),
 }
 
 /// The clap definition of the whole command line (completions and man pages are generated from it).
@@ -443,10 +484,11 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Cli, clap::Error> {
         && tiger.stored_script.is_none()
         && !tiger.list_scripts
         && tiger.delete_script.is_none()
+        && tiger.run_handlers.is_none()
     {
         return Err(Cli::command().error(
             clap::error::ErrorKind::MissingRequiredArgument,
-            "tiger requires a SCRIPT file, --script <NAME>, --list-scripts, or --delete-script <NAME>",
+            "tiger requires a SCRIPT file, --script <NAME>, --run-handlers <open|edit>, --list-scripts, or --delete-script <NAME>",
         ));
     }
     if let Command::Tiger(tiger) = &cli.command
@@ -454,6 +496,25 @@ pub(crate) fn parse(args: &[OsString]) -> Result<Cli, clap::Error> {
         && !tiger.list_scripts
     {
         return Err(Cli::command().error(clap::error::ErrorKind::MissingRequiredArgument, "--json alone on stdout needs `--list-scripts`"));
+    }
+    if let Command::Tiger(tiger) = &cli.command
+        && (tiger.scope_sheet.is_some() || tiger.scope_range.is_some())
+        && tiger.trigger != Some(gridcraft_script::TigerTrigger::Edit)
+    {
+        return Err(Cli::command().error(clap::error::ErrorKind::ArgumentConflict, "--scope-sheet and --scope-range require `--trigger edit`"));
+    }
+    if let Command::Tiger(tiger) = &cli.command
+        && (tiger.event_cell.is_some() || tiger.event_sheet.is_some())
+        && tiger.run_handlers != Some(TigerHandlerEvent::Edit)
+    {
+        return Err(Cli::command().error(clap::error::ErrorKind::ArgumentConflict, "--event-cell and --event-sheet require `--run-handlers edit`"));
+    }
+    if let Command::Tiger(tiger) = &cli.command
+        && tiger.entry.is_some()
+        && tiger.script.is_none()
+        && tiger.stored_script.is_none()
+    {
+        return Err(Cli::command().error(clap::error::ErrorKind::MissingRequiredArgument, "--entry requires a SCRIPT file or `--script <NAME>`"));
     }
     if let Command::Mcp(mcp) = &cli.command
         && mcp.is_headless()

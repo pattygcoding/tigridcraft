@@ -4,11 +4,12 @@
 //! deletes participate in workbook undo/redo and persist via hidden workbook-scope defined names.
 
 use gridcraft_engine::Session;
-use serde_json::{Value as Json, json};
+use serde_json::{Map, Value as Json, json};
 
 pub use gridcraft_engine::cmd::tiger::{
-    MAX_TIGER_SCRIPT_CHARS, MAX_TIGER_SCRIPT_NAME, MAX_TIGER_SCRIPTS, StoredTigerScript, StoredTigerScriptSummary, TIGER_SCRIPT_VERSION,
-    check_script_name, check_script_source,
+    MAX_TIGER_SCOPE_SHEET, MAX_TIGER_SCRIPT_CHARS, MAX_TIGER_SCRIPT_NAME, MAX_TIGER_SCRIPTS, StoredTigerScript, StoredTigerScriptSummary,
+    TIGER_SCRIPT_VERSION, TigerEvent, TigerTrigger, TigerTriggerScope, check_script_name, check_script_source, check_trigger_scope,
+    event_handler_counts, format_trigger_summary, has_event_handlers, matching_scripts,
 };
 
 use crate::{ScriptFailure, ScriptOptions, ScriptOutcome, run_script};
@@ -25,11 +26,34 @@ pub fn load_stored_script(session: &mut Session, name: &str) -> Result<StoredTig
     serde_json::from_value(raw).map_err(|e| format!("could not decode stored Tiger script '{name}': {e}"))
 }
 
-/// Saves a Tiger script into the active workbook under `name`.
+/// Saves a manual Tiger script into the active workbook under `name`.
 ///
 /// When `replace` is `false`, saving over an existing script of the same name fails.
 pub fn save_stored_script(session: &mut Session, name: &str, source: &str, replace: bool) -> Result<StoredTigerScriptSummary, String> {
-    let raw = session.run("tiger.saveScript", json!({"name": name, "source": source, "replace": replace}))?;
+    save_stored_script_with_trigger(session, name, source, TigerTrigger::Manual, None, replace)
+}
+
+/// Saves a Tiger script with an explicit [`TigerTrigger`] and optional [`TigerTriggerScope`] into
+/// the active workbook under `name`.
+///
+/// When `replace` is `false`, saving over an existing script of the same name fails.
+pub fn save_stored_script_with_trigger(
+    session: &mut Session,
+    name: &str,
+    source: &str,
+    trigger: TigerTrigger,
+    scope: Option<TigerTriggerScope>,
+    replace: bool,
+) -> Result<StoredTigerScriptSummary, String> {
+    let mut params = Map::new();
+    params.insert("name".into(), json!(name));
+    params.insert("source".into(), json!(source));
+    params.insert("replace".into(), json!(replace));
+    params.insert("trigger".into(), json!(trigger));
+    if let Some(scope) = scope {
+        params.insert("scope".into(), json!(scope));
+    }
+    let raw = session.run("tiger.saveScript", Json::Object(params))?;
     parse_summary(&raw)
 }
 
@@ -72,5 +96,13 @@ fn parse_summary(raw: &Json) -> Result<StoredTigerScriptSummary, String> {
         .and_then(Json::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .ok_or_else(|| "missing `lines` in tiger.saveScript result".to_string())?;
-    Ok(StoredTigerScriptSummary { name, v, bytes, lines })
+    let trigger = match raw.get("trigger") {
+        None | Some(Json::Null) => TigerTrigger::Manual,
+        Some(val) => serde_json::from_value(val.clone()).map_err(|e| format!("invalid `trigger` in tiger.saveScript result: {e}"))?,
+    };
+    let scope = match raw.get("scope") {
+        None | Some(Json::Null) => None,
+        Some(val) => Some(serde_json::from_value(val.clone()).map_err(|e| format!("invalid `scope` in tiger.saveScript result: {e}"))?),
+    };
+    Ok(StoredTigerScriptSummary { name, v, bytes, lines, trigger, scope })
 }

@@ -11,10 +11,37 @@ use std::io::{self, Write};
 use std::rc::Rc;
 
 use gridcraft_engine::Session;
+use gridcraft_engine::cmd::tiger::TigerEvent;
 use serde_json::{Map, Value as Json, json};
 use tiger_evaluator::{Embedder, Keyword, Value as TigerValue, host_function};
 
 use crate::convert::{json_to_tiger, tiger_to_json};
+
+thread_local! {
+    static CURRENT_EVENT: RefCell<Option<TigerEvent>> = const { RefCell::new(None) };
+}
+
+/// Temporarily exposes the active [`TigerEvent`] to `gridcraft.event()` and restores the prior
+/// value on drop (including across panics).
+pub(crate) struct EventContextGuard {
+    previous: Option<TigerEvent>,
+}
+
+impl EventContextGuard {
+    pub(crate) fn enter(event: TigerEvent) -> Self {
+        let previous = CURRENT_EVENT.with(|slot| slot.borrow_mut().replace(event));
+        Self { previous }
+    }
+}
+
+impl Drop for EventContextGuard {
+    fn drop(&mut self) {
+        let prev = self.previous.take();
+        CURRENT_EVENT.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
 
 /// Maximum bytes captured from Tiger `print` output during a single invocation.
 pub const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -104,8 +131,22 @@ pub(crate) fn register_gridcraft_module(embedder: &mut Embedder, slot: &SessionS
         ("get_range".to_string(), host_function("get_range", move |args, kw| host_get_range(&get_range_slot, args, kw))),
         ("active_sheet".to_string(), host_function("active_sheet", move |args, kw| host_active_sheet(&active_sheet_slot, args, kw))),
         ("sheet_names".to_string(), host_function("sheet_names", move |args, kw| host_sheet_names(&sheet_names_slot, args, kw))),
+        ("event".to_string(), host_function("event", host_event)),
     ];
     embedder.define_module("gridcraft", members)
+}
+
+fn host_event(args: &[TigerValue], keywords: &[Keyword]) -> Result<TigerValue, String> {
+    reject_keywords("event", keywords)?;
+    if !args.is_empty() {
+        return Err(format!("gridcraft.event: expected 0 arguments, got {}", args.len()));
+    }
+    let val = CURRENT_EVENT.with(|slot| match slot.borrow().as_ref() {
+        None => TigerValue::Null,
+        Some(TigerEvent::Open) => json_to_tiger(&json!({"type": "open"})),
+        Some(TigerEvent::Edit { sheet, cell }) => json_to_tiger(&json!({"type": "edit", "sheet": sheet, "cell": cell.a1()})),
+    });
+    Ok(val)
 }
 
 fn with_session<R>(slot: &SessionSlot, f: impl FnOnce(&mut Session) -> Result<R, String>) -> Result<R, String> {

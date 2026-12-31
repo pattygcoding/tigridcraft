@@ -494,10 +494,27 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                     text(ui, egui::RichText::new(app.ui.language.tr(label)).font(theme::ui_font(12.5)).color(t.text_dim));
                 }
                 crate::macro_ui::status(app, ui);
+                let mut reopen_tiger_trust = false;
                 if let Some(d) = app.session.active() {
                     if d.wb.vba_project.is_some() {
                         ui.add_space(12.0);
                         text(ui, egui::RichText::new("Macros preserved (not executed)").font(theme::ui_font(12.5)).color(t.danger));
+                    }
+                    if app.tiger_script.event_scripts_disabled_for(d) {
+                        ui.add_space(12.0);
+                        let label = app.ui.language.tr("Tiger event scripts disabled");
+                        let resp = ui
+                            .add(
+                                egui::Label::new(egui::RichText::new(label).font(theme::ui_font(12.5)).color(t.danger))
+                                    .selectable(false)
+                                    .sense(Sense::click()),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(app.ui.language.tr("Click to review automatic Tiger event scripts for this workbook"));
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+                        if resp.clicked() {
+                            reopen_tiger_trust = true;
+                        }
                     }
                     if d.wb.calc.mode == gridcraft_engine::model::CalcMode::Manual {
                         ui.add_space(12.0);
@@ -521,6 +538,9 @@ pub fn status_bar(app: &mut SheetApp, ui: &mut Ui) {
                                 .color(t.text_dim),
                         );
                     }
+                }
+                if reopen_tiger_trust {
+                    crate::dialogs::tiger_script::reopen_trust_prompt_for_active(app);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Zoom percentage and slider.

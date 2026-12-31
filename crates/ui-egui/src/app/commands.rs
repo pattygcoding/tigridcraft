@@ -67,6 +67,7 @@ impl SheetApp {
             return r;
         }
         let before = self.session.active_window();
+        let edit_before = self.session.active().map(|d| (d.uid, d.revision));
         let zoom_from = matches!(id, "view.zoom" | "view.zoom100" | "view.zoomToSelection").then(|| crate::grid::Trace::key(self));
         let mut params = params;
         if id == "view.zoomToSelection"
@@ -80,7 +81,7 @@ impl SheetApp {
             }
             params["fitZoomMultiplier"] = json!(f64::from(crate::grid::COMPACT_DISPLAY_SCALE) / f64::from(crate::grid::DISPLAY_SCALE));
         }
-        let r = self.session.run(id, params);
+        let r = self.session.run(id, params.clone());
         if let Some(from) = zoom_from {
             crate::grid::Trace::keep_through_zoom(self, from);
         }
@@ -91,6 +92,12 @@ impl SheetApp {
         // Requests the command made (a dialog, a draft) belong to the window it left active.
         self.follow_active_window();
         self.after_engine();
+        if r.is_ok()
+            && let Some((uid, rev_before)) = edit_before
+            && self.session.active().is_some_and(|d| d.uid == uid && d.revision > rev_before)
+        {
+            dialogs::tiger_script::notify_command_edit(self, id, &params);
+        }
         if id == "formulas.autoSum"
             && let Some(ed) = self.editor.as_mut()
             && ed.text.starts_with('=')

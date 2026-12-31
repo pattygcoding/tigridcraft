@@ -5,7 +5,9 @@ use std::path::Path;
 use gridcraft_engine::{Session, core::Region};
 use serde_json::{Value, json};
 
-use crate::args::{CatArgs, Command, ConvertArgs, EvalArgs, FunctionsArgs, InfoArgs, ListArgs, McpArgs, RunArgs, RunStep, SendArgs, TigerArgs};
+use crate::args::{
+    CatArgs, Command, ConvertArgs, EvalArgs, FunctionsArgs, InfoArgs, ListArgs, McpArgs, RunArgs, RunStep, SendArgs, TigerArgs, TigerHandlerEvent,
+};
 use crate::error::{CliError, unicode};
 use crate::script::parse_command;
 use crate::{Io, check, errln, outln, sandbox_check};
@@ -370,7 +372,7 @@ fn tiger(a: &TigerArgs, io: &mut Io) -> Result<(), CliError> {
             return Ok(());
         }
         for item in &scripts {
-            outln!(io, "{}", item.name);
+            outln!(io, "{}\t{}", item.name, item.trigger_summary());
         }
         errln!(io, "{} script{}", scripts.len(), if scripts.len() == 1 { "" } else { "s" });
         return Ok(());
@@ -378,11 +380,18 @@ fn tiger(a: &TigerArgs, io: &mut Io) -> Result<(), CliError> {
     if let Some(save_name) = &a.save_script {
         let path = a.script.as_ref().ok_or_else(|| CliError::engine("missing script file for `--save-script`"))?;
         let source = std::fs::read_to_string(path).map_err(|source| CliError::File { path: path.clone(), source })?;
-        let saved = gridcraft_script::save_stored_script(&mut s, save_name, &source, a.replace).map_err(CliError::engine)?;
+        let trigger = a.trigger.unwrap_or(gridcraft_script::TigerTrigger::Manual);
+        let scope = if a.scope_sheet.is_some() || a.scope_range.is_some() {
+            Some(gridcraft_script::TigerTriggerScope { sheet: a.scope_sheet.clone(), range: a.scope_range.clone() })
+        } else {
+            None
+        };
+        let saved =
+            gridcraft_script::save_stored_script_with_trigger(&mut s, save_name, &source, trigger, scope, a.replace).map_err(CliError::engine)?;
         if !a.quiet {
             outln!(io, "{}", saved.name);
         }
-        errln!(io, "saved script '{}' ({} lines, {} bytes)", saved.name, saved.lines, saved.bytes);
+        errln!(io, "saved script '{}' [{}] ({} lines, {} bytes)", saved.name, saved.trigger_summary(), saved.lines, saved.bytes);
         if let Some(out) = &a.out {
             let out = unicode(out)?;
             let r = exec(io, &mut s, "file.save", json!({"path": out}))?;
@@ -403,35 +412,57 @@ fn tiger(a: &TigerArgs, io: &mut Io) -> Result<(), CliError> {
         }
         return Ok(());
     }
-    let mut options = gridcraft_script::ScriptOptions::default().with_max_steps(a.max_steps);
-    if let Some(entry) = &a.entry {
-        options = options.with_entry(entry.clone()).with_args(a.args.clone());
-    }
-    let run_result = if let Some(stored_name) = &a.stored_script {
-        gridcraft_script::run_stored_script(&mut s, stored_name, &options)
-    } else {
-        let path = a.script.as_ref().ok_or_else(|| CliError::engine("missing script file or `--script <NAME>`"))?;
-        let source = std::fs::read_to_string(path).map_err(|source| CliError::File { path: path.clone(), source })?;
-        let filename = path.display().to_string();
-        gridcraft_script::run_script(&mut s, &source, &filename, &options)
-    };
-    let outcome = match run_result {
-        Ok(outcome) => outcome,
-        Err(failure) => {
-            if !failure.output.is_empty() {
-                write!(io.out, "{}", failure.output).map_err(CliError::Stdout)?;
-            }
-            return Err(CliError::Tiger(Box::new(failure)));
+    if let Some(handler_event) = a.run_handlers {
+        let event = build_cli_tiger_event(&s, handler_event, a.event_sheet.as_deref(), a.event_cell.as_deref())?;
+        let handler_opts = gridcraft_script::ScriptOptions::default().with_max_steps(a.max_steps);
+        let summary = gridcraft_script::run_event_handlers(&mut s, &event, &handler_opts);
+        let combined = summary.combined_output();
+        if !combined.is_empty() {
+            write!(io.out, "{combined}").map_err(CliError::Stdout)?;
         }
-    };
-    if !outcome.output.is_empty() {
-        write!(io.out, "{}", outcome.output).map_err(CliError::Stdout)?;
+        if let Some((_, first_failure)) = summary.failures().next() {
+            for (name, extra) in summary.failures().skip(1) {
+                errln!(io, "error: handler '{name}': {extra}");
+            }
+            return Err(CliError::Tiger(Box::new(first_failure.clone())));
+        }
+        let kind_name = match handler_event {
+            TigerHandlerEvent::Open => "open",
+            TigerHandlerEvent::Edit => "edit",
+        };
+        errln!(io, "ran {} event handler{} ({kind_name})", summary.matched(), if summary.matched() == 1 { "" } else { "s" });
     }
-    if !a.quiet
-        && let Some(ret) = &outcome.return_value
-        && !ret.is_null()
-    {
-        outln!(io, "{}", serde_json::to_string(ret).unwrap_or_default());
+    if a.stored_script.is_some() || a.script.is_some() {
+        let mut options = gridcraft_script::ScriptOptions::default().with_max_steps(a.max_steps);
+        if let Some(entry) = &a.entry {
+            options = options.with_entry(entry.clone()).with_args(a.args.clone());
+        }
+        let run_result = if let Some(stored_name) = &a.stored_script {
+            gridcraft_script::run_stored_script(&mut s, stored_name, &options)
+        } else {
+            let path = a.script.as_ref().ok_or_else(|| CliError::engine("missing script file or `--script <NAME>`"))?;
+            let source = std::fs::read_to_string(path).map_err(|source| CliError::File { path: path.clone(), source })?;
+            let filename = path.display().to_string();
+            gridcraft_script::run_script(&mut s, &source, &filename, &options)
+        };
+        let outcome = match run_result {
+            Ok(outcome) => outcome,
+            Err(failure) => {
+                if !failure.output.is_empty() {
+                    write!(io.out, "{}", failure.output).map_err(CliError::Stdout)?;
+                }
+                return Err(CliError::Tiger(Box::new(failure)));
+            }
+        };
+        if !outcome.output.is_empty() {
+            write!(io.out, "{}", outcome.output).map_err(CliError::Stdout)?;
+        }
+        if !a.quiet
+            && let Some(ret) = &outcome.return_value
+            && !ret.is_null()
+        {
+            outln!(io, "{}", serde_json::to_string(ret).unwrap_or_default());
+        }
     }
     if let Some(out) = &a.out {
         let out = unicode(out)?;
@@ -443,6 +474,27 @@ fn tiger(a: &TigerArgs, io: &mut Io) -> Result<(), CliError> {
         print_range(io, &mut s, range, a.sheet.as_deref(), a.formulas, a.csv)?;
     }
     Ok(())
+}
+
+fn build_cli_tiger_event(
+    s: &Session,
+    kind: TigerHandlerEvent,
+    sheet_override: Option<&str>,
+    cell_override: Option<&str>,
+) -> Result<gridcraft_script::TigerEvent, CliError> {
+    match kind {
+        TigerHandlerEvent::Open => Ok(gridcraft_script::TigerEvent::Open),
+        TigerHandlerEvent::Edit => {
+            let active_sheet = s.active().and_then(|d| d.wb.active()).map(|sh| sh.name.clone()).unwrap_or_else(|| "Sheet1".to_string());
+            let raw_cell = cell_override.unwrap_or("A1").trim();
+            let (prefixed_sheet, cell_part) = match raw_cell.rsplit_once('!') {
+                Some((sh, c)) => (Some(gridcraft_engine::core::unquote_sheet(sh)), c.trim()),
+                None => (None, raw_cell),
+            };
+            let sheet = sheet_override.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or(prefixed_sheet).unwrap_or(active_sheet);
+            gridcraft_script::TigerEvent::edit_a1(sheet, cell_part).map_err(CliError::engine)
+        }
+    }
 }
 
 fn commands(a: &ListArgs, io: &mut Io) -> Result<(), CliError> {

@@ -21,6 +21,7 @@
 
 mod bridge;
 mod convert;
+mod events;
 mod runner;
 mod storage;
 
@@ -37,11 +38,16 @@ use tiger_evaluator::{Embedder, ScriptError as TigerScriptError};
 
 pub use bridge::MAX_OUTPUT_BYTES;
 pub use convert::{MAX_VALUE_DEPTH, json_to_tiger, tiger_to_json};
-pub use runner::{BackgroundResult, BackgroundRun};
+pub use events::{
+    EventRunSummary, EventTrustDecision, EventTrustState, HandlerRunReport, MAX_EVENT_DEPTH, current_event_depth, evaluate_event_trust,
+    is_event_handler_active, run_event_handlers,
+};
+pub use runner::{BackgroundEventResult, BackgroundEventRun, BackgroundResult, BackgroundRun};
 pub use storage::{
-    MAX_TIGER_SCRIPT_CHARS, MAX_TIGER_SCRIPT_NAME, MAX_TIGER_SCRIPTS, StoredTigerScript, StoredTigerScriptSummary, TIGER_SCRIPT_VERSION,
-    check_script_name, check_script_source, delete_stored_script, list_stored_scripts, load_stored_script, run_stored_script, save_stored_script,
-    stored_script_filename,
+    MAX_TIGER_SCOPE_SHEET, MAX_TIGER_SCRIPT_CHARS, MAX_TIGER_SCRIPT_NAME, MAX_TIGER_SCRIPTS, StoredTigerScript, StoredTigerScriptSummary,
+    TIGER_SCRIPT_VERSION, TigerEvent, TigerTrigger, TigerTriggerScope, check_script_name, check_script_source, check_trigger_scope,
+    delete_stored_script, event_handler_counts, format_trigger_summary, has_event_handlers, list_stored_scripts, load_stored_script,
+    matching_scripts, run_stored_script, save_stored_script, save_stored_script_with_trigger, stored_script_filename,
 };
 pub use tiger_evaluator::{Keyword, Keywords, Value as TigerValue, keywords};
 

@@ -240,6 +240,12 @@ impl SheetApp {
         };
         match r {
             Ok(_) => {
+                if !unchanged
+                    && let Some(sheet_name) =
+                        self.session.documents().iter().find(|d| d.uid == ed.doc).and_then(|d| d.wb.sheet(ed.sheet)).map(|sh| sh.name.clone())
+                {
+                    crate::dialogs::tiger_script::notify_cell_edit(self, ed.doc, sheet_name, ed.cell);
+                }
                 if dr != 0 || dc != 0 {
                     self.move_after_enter(dr, dc);
                 }

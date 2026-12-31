@@ -94,6 +94,10 @@ fn conflicting_flags_are_refused_before_anything_starts() {
     usage_error(&["tiger", "--json", "a.tg"], "--list-scripts");
     usage_error(&["tiger", "--replace", "a.tg"], "--save-script");
     usage_error(&["tiger", "--save-script", "Totals"], "SCRIPT");
+    usage_error(&["tiger", "--run-handlers", "open", "--list-scripts"], "--list-scripts");
+    usage_error(&["tiger", "--run-handlers", "open", "--event-cell", "A1"], "--run-handlers edit");
+    usage_error(&["tiger", "--run-handlers", "open", "--entry", "main"], "--entry");
+    usage_error(&["tiger", "a.tg", "--save-script", "S", "--trigger", "open", "--scope-range", "A1"], "--trigger edit");
 }
 
 #[test]
@@ -103,6 +107,8 @@ fn a_value_that_cannot_mean_anything_is_a_usage_error() {
     usage_error(&["check", "x.xlsx", "--max-report", "many"], "--max-report");
     usage_error(&["run", "--cmd", "x={bad"], "--cmd");
     usage_error(&["tiger", "a.tg", "--entry", "main", "--arg", "{bad"], "--arg");
+    usage_error(&["tiger", "a.tg", "--save-script", "S", "--trigger", "onSave"], "--trigger");
+    usage_error(&["tiger", "--run-handlers", "close"], "--run-handlers");
     usage_error(&["send", "7979", "m", "{bad"], "JSON");
 }
 

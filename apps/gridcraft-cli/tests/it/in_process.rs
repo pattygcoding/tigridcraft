@@ -290,13 +290,14 @@ function scale(factor) {
     // List scripts in plain text and JSON.
     let (code, out, err) = run(&["tiger", "--in", &book, "--list-scripts"]);
     assert_eq!(code, 0, "{err}");
-    assert_eq!(out.trim(), "Scale");
+    assert_eq!(out.trim(), "Scale\tmanual");
 
     let (code, out, err) = run(&["tiger", "--in", &book, "--list-scripts", "--json"]);
     assert_eq!(code, 0, "{err}");
     let listed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON list");
     assert_eq!(listed[0]["name"], serde_json::json!("Scale"));
-    assert_eq!(listed[0]["v"], serde_json::json!(1));
+    assert_eq!(listed[0]["v"], serde_json::json!(gridcraft_script::TIGER_SCRIPT_VERSION));
+    assert_eq!(listed[0]["trigger"], serde_json::json!("manual"));
 
     // Run stored script by name with entry + arg.
     let (code, out, err) = run(&["tiger", "--in", &book, "--script", "Scale", "--entry", "scale", "--arg", "3", "--out", &out_book]);
@@ -318,4 +319,94 @@ function scale(factor) {
     let (code, out, err) = run(&["tiger", "--in", &book, "--list-scripts"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(out.trim(), "");
+}
+
+#[test]
+fn tiger_cli_lists_triggers_and_runs_opt_in_event_handlers() {
+    let dir = Dir::new("tiger-events");
+    let open_script = dir.file("on_open.tg");
+    let edit_script = dir.file("on_edit.tg");
+    let book = dir.file("hooks.xlsx");
+    let out_open = dir.file("after-open.xlsx");
+    let out_edit = dir.file("after-edit.xlsx");
+
+    std::fs::write(
+        &open_script,
+        r#"
+import * as gc from "gridcraft";
+gc.run("cell.set", {"cell": "A1", "input": "opened"});
+print("open-hook");
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &edit_script,
+        r#"
+import * as gc from "gridcraft";
+const ev = gc.event();
+gc.run("cell.set", {"cell": "C1", "input": ev["sheet"] + ":" + ev["cell"]});
+print("edit-hook:" + ev["cell"]);
+"#,
+    )
+    .unwrap();
+
+    // Seed workbook and save open + scoped edit handlers.
+    let (code, _, err) = run(&["run", "--quiet", "--cmd", r#"cell.set={"cell":"B2","input":"10"}"#, "--out", &book]);
+    assert_eq!(code, 0, "{err}");
+
+    let (code, _, err) = run(&["tiger", &open_script, "--in", &book, "--save-script", "Boot", "--trigger", "open", "--out", &book, "--overwrite"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = run(&[
+        "tiger",
+        &edit_script,
+        "--in",
+        &book,
+        "--save-script",
+        "WatchB",
+        "--trigger",
+        "edit",
+        "--scope-sheet",
+        "Sheet1",
+        "--scope-range",
+        "B1:B5",
+        "--out",
+        &book,
+        "--overwrite",
+    ]);
+    assert_eq!(code, 0, "{err}");
+
+    // Plain text and JSON --list-scripts show triggers and scope.
+    let (code, out, err) = run(&["tiger", "--in", &book, "--list-scripts"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "Boot\topen\nWatchB\tedit (Sheet1!B1:B5)");
+
+    let (code, out, err) = run(&["tiger", "--in", &book, "--list-scripts", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let listed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+    assert_eq!(listed[0]["name"], serde_json::json!("Boot"));
+    assert_eq!(listed[0]["trigger"], serde_json::json!("open"));
+    assert_eq!(listed[1]["name"], serde_json::json!("WatchB"));
+    assert_eq!(listed[1]["trigger"], serde_json::json!("edit"));
+    assert_eq!(listed[1]["scope"], serde_json::json!({"sheet": "Sheet1", "range": "B1:B5"}));
+
+    // Opt-in --run-handlers open runs Boot and writes A1.
+    let (code, out, err) = run(&["tiger", "--in", &book, "--run-handlers", "open", "--out", &out_open]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "open-hook\n");
+    assert!(err.contains("ran 1 event handler (open)"), "{err}");
+    let (code, cat_out, _) = run(&["cat", &out_open, "--range", "A1:C1", "--csv"]);
+    assert_eq!((code, cat_out.trim()), (0, "opened,,"));
+
+    // Opt-in --run-handlers edit with in-scope cell B3 runs WatchB and writes C1.
+    let (code, out, err) = run(&["tiger", "--in", &book, "--run-handlers", "edit", "--event-cell", "B3", "--out", &out_edit]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "edit-hook:B3\n");
+    let (code, cat_out, _) = run(&["cat", &out_edit, "--range", "C1:C1", "--csv"]);
+    assert_eq!((code, cat_out.trim()), (0, "Sheet1:B3"));
+
+    // Out-of-scope cell does not trigger WatchB.
+    let (code, out, err) = run(&["tiger", "--in", &book, "--run-handlers", "edit", "--event-cell", "Z9"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, "");
+    assert!(err.contains("ran 0 event handlers (edit)"), "{err}");
 }

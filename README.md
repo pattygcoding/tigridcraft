@@ -40,23 +40,24 @@ print("Revenue total: " + str(total));
 ### What this fork adds today
 
 - **Tiger ribbon tab**: adds a **Tiger** tab with the **Run Script** button right after **Automate**.
-- **Tiger Script dialog**: saved-script manager (picker, script name field, **Save** with overwrite confirmation, **Delete** with one-click **Undo**), multi-line editor, non-blocking **Run** (`Ctrl+Enter` / `Cmd+Enter`) with an interactive **Stop** button, **Clear** and **Close** buttons, status line, and an output and error pane.
-- **Workbook script persistence**: stores Tiger scripts inside `.xlsx`, `.xlsm`, and GridCraft JSON workbooks via hidden workbook-scope defined names (`_gc_tiger_<n>_<k>`, versioned JSON), with undoable `tiger.saveScript` / `tiger.deleteScript` and query `tiger.listScripts` / `tiger.getScript` engine commands.
-- **Embedded runtime (`crates/script`)**: exposes `gridcraft.run`, `get_cell`, `get_range`, `active_sheet`, and `sheet_names`, a snapshot-based `BackgroundRun` worker with cooperative cancellation, and helpers to list, load, save, delete, and run workbook-stored scripts. Each completed run records one undo step, cancelled or failed runs leave the workbook unchanged, and runs default to a 1,000,000-step VM safety cap.
-- **CLI subcommand (`gridcraft-cli tiger`)**: runs `.tg` files or workbook-stored scripts (`--script <name>`), and lists, saves, or deletes stored scripts (`--list-scripts`, `--save-script`, `--delete-script`).
+- **Tiger Script dialog**: saved-script manager (picker with trigger tags, script name field, **Save** with overwrite confirmation, **Delete** with one-click **Restore deleted**), **Runs on** trigger picker (**Manual**, **Workbook open**, **After cell edit** with optional **Sheet** and **Range** scope), multi-line editor, non-blocking **Run** (`Ctrl+Enter` / `Cmd+Enter`) with an interactive **Stop** button, **Clear** and **Close** buttons, status line, and an output and error pane.
+- **Workbook script persistence and event hooks**: stores Tiger scripts inside `.xlsx`, `.xlsm`, and GridCraft JSON workbooks via hidden workbook-scope defined names (`_gc_tiger_<n>_<k>`, versioned v2 JSON with backward-compatible v1 migration). Supports `open` and scoped `edit` triggers with an open-time **Run** / **Don't run** trust notice bar for files from disk, a **Tiger event scripts disabled** status indicator, a re-entrancy guard preventing edit loops, per-handler undo groups, and failure rollback that keeps later handlers running. VBA projects are preserved untouched and never executed.
+- **Embedded runtime (`crates/script`)**: exposes `gridcraft.run`, `get_cell`, `get_range`, `active_sheet`, `sheet_names`, and `event`, snapshot-based `BackgroundRun` / `BackgroundEventRun` workers with cooperative cancellation, `run_event_handlers`, `evaluate_event_trust`, and helpers to list, load, save, delete, and run workbook-stored scripts. Each mutating run records one undo step, cancelled or failed runs leave the workbook unchanged, and runs default to a 1,000,000-step VM safety cap.
+- **CLI subcommand (`gridcraft-cli tiger`)**: runs `.tg` files or workbook-stored scripts (`--script <name>`), lists, saves (with `--trigger` and `--scope-*`), or deletes stored scripts (`--list-scripts`, `--save-script`, `--delete-script`), and executes stored event handlers headlessly on opt-in (`--run-handlers open|edit`).
 
 ```sh
 gridcraft-cli tiger summary.tg --in sales.xlsx --out sales-summary.xlsx --print A1:D5
 gridcraft-cli tiger summary.tg --in sales.xlsx --save-script Summary --out sales.xlsx --overwrite
 gridcraft-cli tiger --in sales.xlsx --script Summary --out sales-summary.xlsx
+gridcraft-cli tiger --in sales.xlsx --run-handlers open --out sales-opened.xlsx
 ```
 
-See [docs/tiger-scripting.md](docs/tiger-scripting.md) for the module API, workbook storage format, undo behavior, sandboxing notes, and CLI flags. The language lives at [pattygcoding/Tiger-Programming-Language](https://github.com/pattygcoding/Tiger-Programming-Language).
+See [docs/tiger-scripting.md](docs/tiger-scripting.md) for the module API, workbook storage format, event-hook trust and scope rules, undo behavior, sandboxing notes, and CLI flags. The language lives at [pattygcoding/Tiger-Programming-Language](https://github.com/pattygcoding/Tiger-Programming-Language).
 
 ### Current limits
 
 - Stored scripts persist in `.xlsx`, `.xlsm`, and GridCraft JSON workbooks (up to 100 scripts per workbook, 256 KiB source each); flat exports such as CSV, TSV, and HTML do not carry stored scripts.
-- There are no on-open or on-edit event hooks yet; scripts only run when invoked explicitly.
+- Untrusted workbooks opened from disk keep `open` and `edit` event scripts disabled until you click **Run** in the session notice bar; multi-cell operations (fill, paste, `range.setValues`) trigger after-edit hooks using the edited range's top-left cell, and `edit.undo` / `edit.redo` never fire edit hooks.
 - Background execution with interactive **Stop** runs on a worker thread on desktop targets; WebAssembly builds still execute scripts synchronously, and editing the target workbook while a background run is in flight rejects stale adoption rather than overwriting your edits.
 
 ---
